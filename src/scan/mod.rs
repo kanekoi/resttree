@@ -33,7 +33,7 @@ pub fn scan(target: &str, full: bool, progress: &Progress) -> Result<Scan, Strin
             Ok(found) => {
                 let index = Arc::new(found.index);
                 let result = done(index.clone(), found.how);
-                if let Some(k) = found.keep {
+                if let Some(k) = found.keep.filter(|k| k.due) {
                     let write = move || { let _ = snapshot::save(&table, &k.journal, k.usn, k.full, &k.parts, &index.names, &k.open); }; // without it the next scan is a full one
                     *SAVING.lock().unwrap_or_else(|e| e.into_inner()) = std::thread::Builder::new().spawn(write).ok();
                 }

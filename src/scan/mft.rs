@@ -32,12 +32,11 @@ pub fn ioctl<I, O>(h: &Handle, code: u32, input: &I, out: &mut [O]) -> Result<us
 
 /// The file table of an open volume, or a copy of one in a file.
 pub struct Table {
-    /// Path to read the table from: the volume device, or a copy in a file.
-    device: String,
-    /// For control codes. None for a copy. Opened without the right to read data: with it, Windows first writes all unsaved data of the
-    /// whole volume to the disk, which can take seconds.
+    /// What to read the table from, and where the volume starts on it: the disk, the volume, or a copy in a file.
+    device: (String, u64),
+    /// For control codes. None for a copy.
     pub volume: Option<Handle>,
-    /// The volume opened for small reads, when somebody needs it.
+    /// `device` opened for small reads, when somebody needs it.
     data: OnceLock<Option<Handle>>,
     /// (byte offset on the volume, bytes) in table order.
     extents: Vec<(u64, u64)>,
@@ -73,6 +72,19 @@ pub fn read_at(h: &Handle, offset: u64, buf: &mut [u8]) -> Result<(), u32> {
     if ok != 0 && n as usize == buf.len() { Ok(()) } else { Err(unsafe { GetLastError() }) }
 }
 
+/// The disk a volume lies on and where it starts there. The first read through a volume handle makes Windows write all unsaved data of the
+/// volume to the disk first, which was measured at 0.6 to 2 seconds; reads from the disk itself do not wait for that. `table` is where the file
+/// table starts: only when its first two records can be read there is the disk used (an encrypted or spanned volume fails this check).
+fn disk_below(volume: &Handle, table: u64, record: usize) -> Option<(String, u64)> {
+    let mut e: [VOLUME_DISK_EXTENTS; 1] = unsafe { std::mem::zeroed() };
+    ioctl(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &(), &mut e).ok()?; // a volume on several disks does not fit in here: an error
+    let (path, start) = (format!(r"\\.\PhysicalDrive{}", e[0].Extents[0].DiskNumber), u64::try_from(e[0].Extents[0].StartingOffset).ok()?);
+    let mut b = vec![0u8; 8192];
+    read_at(&open(&path, GENERIC_READ, 0).ok()?, start.checked_add(table)?, &mut b).ok()?;
+    let is = |r: usize| in_use(&b[r * record..]) && b[r * record + 0x2C..r * record + 0x30] == (r as u32).to_le_bytes();
+    (is(0) && is(1)).then_some((path, start))
+}
+
 /// One bit per record in use.
 enum Bitmap { At(Vec<(u64, u64)>), Known(Vec<u8>), Missing }
 
@@ -93,6 +105,7 @@ impl Table {
         if extents.iter().map(|e| e.1).sum::<u64>() < bytes { return Err(ERROR_INVALID_DATA); }
         let bitmap = retrieval(&format!(r"\\?\{drive}:\$MFT::$BITMAP")).map_or(Bitmap::Missing, |e| Bitmap::At(to_bytes(e)));
         let space = Volume { capacity: v.TotalClusters as u64 * cluster, free: v.FreeClusters as u64 * cluster };
+        let device = disk_below(&volume, extents[0].0, record).unwrap_or((device, 0));
         Ok(Self { device, volume: Some(volume), data: OnceLock::new(), extents, bytes, record, cluster, bitmap, space, serial: v.VolumeSerialNumber as u64 })
     }
 
@@ -101,11 +114,11 @@ impl Table {
         drop(open(path, GENERIC_READ, 0)?);
         let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
         let bitmap = std::fs::read(std::path::Path::new(path).with_file_name("bitmap.bin")).map_or(Bitmap::Missing, Bitmap::Known);
-        Ok(Self { device: path.into(), volume: None, data: OnceLock::new(), extents: vec![(0, bytes)], bytes, record: 1024, cluster: 4096, bitmap, space: Volume::default(), serial: 0 })
+        Ok(Self { device: (path.into(), 0), volume: None, data: OnceLock::new(), extents: vec![(0, bytes)], bytes, record: 1024, cluster: 4096, bitmap, space: Volume::default(), serial: 0 })
     }
 
     /// Small reads of whole clusters.
-    pub fn read_clusters(&self, offset: u64, buf: &mut [u8]) -> Option<()> { read_at(self.data.get_or_init(|| open(&self.device, GENERIC_READ, 0).ok()).as_ref()?, offset, buf).ok() }
+    pub fn read_clusters(&self, offset: u64, buf: &mut [u8]) -> Option<()> { read_at(self.data.get_or_init(|| open(&self.device.0, GENERIC_READ, 0).ok()).as_ref()?, self.device.1.checked_add(offset)?, buf).ok() }
 
     fn bits(&self) -> Option<Vec<u8>> {
         let bits = match &self.bitmap {
@@ -162,7 +175,7 @@ impl Table {
         struct Op { ov: OVERLAPPED, read: usize }
         let bits = self.bits();
         let (reads, used) = (self.plan(&bits), self.used(&bits));
-        let fast = open(&self.device, GENERIC_READ, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED).map_err(|e| format!("Cannot read {} (error {e}).", self.device))?;
+        let fast = open(&self.device.0, GENERIC_READ, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED).map_err(|e| format!("Cannot read {} (error {e}).", self.device.0))?;
         progress.total.store(used as u64, Relaxed);
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
         let slots = DEPTH + threads;
@@ -184,7 +197,8 @@ impl Table {
             unsafe {
                 let op = &mut *(ops as *mut Op).add(slot);
                 (op.ov, op.read) = (std::mem::zeroed(), i);
-                (op.ov.Anonymous.Anonymous.Offset, op.ov.Anonymous.Anonymous.OffsetHigh) = (r.offset as u32, (r.offset >> 32) as u32);
+                let at = self.device.1 + r.offset;
+                (op.ov.Anonymous.Anonymous.Offset, op.ov.Anonymous.Anonymous.OffsetHigh) = (at as u32, (at >> 32) as u32);
                 flying.fetch_add(1, AcqRel);
                 if ReadFile(fast.raw(), (memory + slot * CHUNK) as _, r.len, null_mut(), &mut op.ov) == 0 && GetLastError() != ERROR_IO_PENDING {
                     error.store(GetLastError().max(1), Relaxed);
@@ -237,7 +251,7 @@ pub fn name_room(records: usize) -> Result<Names, String> { Names::new((records 
 
 /// What a scan of the table gives: the tree, and what the next one can start from.
 pub struct Found { pub index: Index, pub how: How, pub keep: Option<Keep> }
-pub struct Keep { pub parts: Vec<Vec<Entry>>, pub open: Marks, pub journal: Journal, pub usn: i64, pub full: u64 }
+pub struct Keep { pub parts: Vec<Vec<Entry>>, pub open: Marks, pub journal: Journal, pub usn: i64, pub full: u64, /** worth writing a new snapshot */ pub due: bool }
 
 /// Scans the table: from the snapshot and the change journal when they fit together, else by reading all of it.
 pub fn scan(table: &Table, root: Vec<u16>, full: bool, progress: &Progress) -> Result<Found, String> {
@@ -267,7 +281,7 @@ pub fn scan(table: &Table, root: Vec<u16>, full: bool, progress: &Progress) -> R
     let mut index = Index::build(&parts, names, root, ROOT, table.records());
     index.volume = table.space;
     clock.lap("build the tree");
-    Ok(Found { index, how: How::Mft, keep: keep.map(|(open, journal, usn)| Keep { parts, open, journal, usn, full: snapshot::seconds() }) })
+    Ok(Found { index, how: How::Mft, keep: keep.map(|(open, journal, usn)| Keep { parts, open, journal, usn, full: snapshot::seconds(), due: true }) })
 }
 
 /// The scan that starts from the snapshot. None: there is none, or it is too old for the journal.
@@ -292,8 +306,8 @@ fn quick(table: &Table, volume: &Handle, j: Journal, root: &[u16], progress: &Pr
     index.volume = table.space;
     clock.lap("build the tree");
     // written again only when a good part of the journal has gone by: the file is over 100 MB
-    let keep = (c.next - saved.usn > j.max as i64 / 8).then_some(Keep { parts, open: c.open, journal: j, usn: c.next, full: saved.full });
-    Some(Found { index, how: How::Journal, keep })
+    let due = c.next - saved.usn > j.max as i64 / 8;
+    Some(Found { index, how: How::Journal, keep: Some(Keep { parts, open: c.open, journal: j, usn: c.next, full: saved.full, due }) })
 }
 
 /// Prints how long each step took when WTRS_TIMES is set.
@@ -404,7 +418,7 @@ mod tests {
         }
         let t = std::time::Instant::now();
         let table = Table::open('C').unwrap();
-        println!("Table::open {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        println!("Table::open {:.1} ms, reads from {:?}", t.elapsed().as_secs_f64() * 1e3, table.device);
         let t = std::time::Instant::now();
         let bits = table.bits();
         println!("bitmap {:.1} ms, {} used", t.elapsed().as_secs_f64() * 1e3, table.used(&bits));

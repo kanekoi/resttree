@@ -89,9 +89,6 @@ impl Names {
         debug_assert!(at as u64 + len as u64 <= self.limit as u64);
         unsafe { std::slice::from_raw_parts(self.base.add(at as usize), len as usize) }
     }
-
-    /// Committed bytes, for the memory figure in the status bar.
-    pub fn bytes(&self) -> usize { self.next.load(Relaxed).min(self.limit) as usize * 2 }
 }
 
 impl Drop for Names {

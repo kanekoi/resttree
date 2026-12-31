@@ -343,7 +343,7 @@ mod tests {
         drop(held);
         // what other programs changed between the two scans may differ, nothing else
         let busy = follow(table.volume.as_ref().unwrap(), &j, j.next, i64::MIN, Marks::new(table.records()), table.records()).unwrap();
-        let (q, f) = (&quick.index, &full.index);
+        let (q, f, held_by_others) = (&quick.index, &full.index, &quick.keep.as_ref().unwrap().open);
         let key = |x: &Index, i: u32| { let n = &x.nodes[i as usize]; (n.id, x.nodes[n.parent as usize].id, x.name(i).to_vec()) };
         let facts = |x: &Index, i: u32| { let n = &x.nodes[i as usize]; if n.is_dir() { (0, 0, 0, n.attrs, n.flags) } else { (n.size, n.alloc, n.mtime, n.attrs, n.flags & DIR) } };
         let mut seen: HashMap<_, u32> = (1..q.nodes.len() as u32).map(|i| (key(q, i), i)).collect();
@@ -353,7 +353,7 @@ mod tests {
         let mut judge = |x: &Index, i: u32, what: String| {
             let id = x.nodes[i as usize].id;
             let mine = x.path(i).starts_with(&ours);
-            if mine || !(busy.changed.has(id) || busy.open.has(id) || quick_open(&k_open(&quick), id)) { unexplained += 1; if unexplained < 25 { println!("UNEXPLAINED {what}: {} (record {id})", String::from_utf16_lossy(&x.path(i))); } } else { explained += 1; }
+            if mine || !(busy.changed.has(id) || busy.open.has(id) || held_by_others.has(id)) { unexplained += 1; if unexplained < 25 { println!("UNEXPLAINED {what}: {} (record {id})", String::from_utf16_lossy(&x.path(i))); } } else { explained += 1; }
         };
         for i in 1..f.nodes.len() as u32 {
             if f.path_starts(i, &ours) { ours_checked += 1; }
@@ -368,7 +368,4 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert!(ours_checked > 340 && unexplained == 0);
     }
-
-    fn k_open(f: &super::super::mft::Found) -> Option<&Marks> { f.keep.as_ref().map(|k| &k.open) }
-    fn quick_open(m: &Option<&Marks>, id: u32) -> bool { m.is_some_and(|m| m.has(id)) }
 }
