@@ -277,7 +277,7 @@ fn whole(table: &Table, root: &[u16], progress: &Progress) -> Result<Found, Stri
     // The table was written out before it was read, but it went on changing meanwhile: whatever changed just now is read again through the file
     // system. Without a readable journal the result is as of the moment the scan began, and the next scan is a full one too.
     let mut keep = None;
-    if let (Some((volume, journal)), Some(mut c)) = (live, recent) && let Ok(c2) = snapshot::follow(volume, &journal, c.next, i64::MIN, c.open, table.records()) {
+    if let (Some((volume, journal)), Some(mut c)) = (live, recent) && let Ok(c2) = snapshot::insist(c.next, c.next, |at| snapshot::follow(volume, &journal, at, i64::MIN, c.open.clone(), table.records())) {
         c.changed.add(&c2.changed);
         c.changed.add(&c2.open);
         let n = snapshot::patch(table, volume, &names, &mut parts, &c.changed)?;
@@ -300,7 +300,7 @@ fn quick(table: &Table, root: &[u16], progress: &Progress) -> Option<Found> {
     let mut open = Marks::new(table.records());
     open.add(&saved.open);
     let (loaded, changes) = std::thread::scope(|s| {
-        let changes = s.spawn(|| snapshot::follow(volume, &j, saved.usn, i64::MIN, open, table.records()));
+        let changes = s.spawn(|| snapshot::insist(saved.usn, saved.usn, |at| snapshot::follow(volume, &j, at, i64::MIN, open.clone(), table.records())));
         (saved.load(table.records()), changes.join().unwrap())
     });
     let (mut parts, names) = loaded?;

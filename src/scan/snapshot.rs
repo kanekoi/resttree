@@ -18,6 +18,7 @@ const TAIL: i64 = 1 << 20;
 pub fn seconds() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
 /// One bit per record.
+#[derive(Clone)]
 pub struct Marks(Vec<u64>);
 impl Marks {
     pub fn count(&self) -> usize { self.0.iter().map(|w| w.count_ones() as usize).sum() }
@@ -153,7 +154,19 @@ pub fn patch(table: &Table, volume: &Handle, names: &Names, parts: &mut Vec<Vec<
 /// Marks from the journal for a scan that starts now: what changed too recently to be on the disk for sure, and what is open.
 pub fn recent(volume: &Handle, j: &Journal, records: usize) -> Result<Changes, u32> {
     let now = (seconds() as i64 + 11_644_473_600) * 10_000_000;
-    follow(volume, j, j.first, now - SETTLE, Marks::new(records), records)
+    insist(j.first, j.next, |from| follow(volume, j, from, now - SETTLE, Marks::new(records), records))
+}
+
+/// A busy journal drops its oldest records at any moment, also between asking where it begins and reading there. Up to four tries; each begins
+/// a quarter further on (or at the same place when `next` is `first`), so the newest records, which matter most, are reached in any case.
+pub fn insist<T>(first: i64, next: i64, mut read: impl FnMut(i64) -> Result<T, u32>) -> Result<T, u32> {
+    let mut last = read(first);
+    for quarter in 1..4 {
+        if last.is_ok() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        last = read(first + (next - first) / 4 * quarter);
+    }
+    last
 }
 
 #[derive(Clone, Copy)]
@@ -313,6 +326,14 @@ mod tests {
     }
 
     #[test]
+    fn a_journal_that_lost_its_beginning_is_read_from_further_on() {
+        assert_eq!(insist(1000, 5000, |from| if from < 2500 { Err(1181) } else { Ok(from) }), Ok(3000));
+        let mut tries = 0;
+        assert_eq!(insist(7, 7, |from| { tries += 1; if tries < 3 { Err(5) } else { Ok(from) } }), Ok(7));
+        assert_eq!(insist(0, 8, |_| Err::<(), _>(1181)), Err(1181));
+    }
+
+    #[test]
     fn the_journal_marks_changes_and_open_files() {
         let (mut changed, mut open) = (Marks::new(200), Marks::new(200));
         open.set(7); // still open since the last snapshot
@@ -368,8 +389,8 @@ mod tests {
         held.sync_all().unwrap();
 
         let j = journal(table.volume.as_ref().unwrap()).unwrap();
-        let (_, quick) = run(false);
         let after = seconds() as u32;
+        let (_, quick) = run(false);
         assert_eq!(quick.how, How::Journal);
         let (_, full) = run(true);
         drop(held);
@@ -377,7 +398,8 @@ mod tests {
         let busy = follow(table.volume.as_ref().unwrap(), &j, j.next, i64::MIN, Marks::new(table.records()), table.records()).unwrap();
         let (q, f, held_by_others) = (&quick.index, &full.index, &quick.keep.as_ref().unwrap().open);
         let key = |x: &Index, i: u32| { let n = &x.nodes[i as usize]; (n.id, x.nodes[n.parent as usize].id, x.name(i).to_vec()) };
-        let facts = |x: &Index, i: u32| { let n = &x.nodes[i as usize]; if n.is_dir() { (0, 0, 0, n.attrs, n.flags) } else { (n.size, n.alloc, n.mtime, n.attrs, n.flags & DIR) } };
+        // NTFS sets and clears bit 28 of a folder's attributes by itself, without a word in the journal
+        let facts = |x: &Index, i: u32| { let n = &x.nodes[i as usize]; if n.is_dir() { (0, 0, 0, n.attrs & !(1 << 28), n.flags) } else { (n.size, n.alloc, n.mtime, n.attrs, n.flags & DIR) } };
         let mut seen: HashMap<_, u32> = (1..q.nodes.len() as u32).map(|i| (key(q, i), i)).collect();
         let (mut unexplained, mut explained, mut same) = (0, 0, 0);
         let ours: Vec<u16> = dir.to_string_lossy().encode_utf16().collect();

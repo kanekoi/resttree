@@ -1,15 +1,29 @@
-<p align="center"><img src="res/icon.png" width="160" alt="resttree icon: a tree whose crown is a treemap"></p>
+<p align="center"><img src="res/icon.png" width="160" alt="resttree icon: a folder whose front is a treemap"></p>
 
 # resttree
 
 Shows what fills your disk, at once. A native Windows program in Rust: folder tree, file types, treemap, file search and CSV export
-in one exe of about @EXE@ without a runtime or an installer. It works like WizTree, only much faster.
+in one exe of 1 MB, without a runtime. It works like WizTree, only much faster.
 
 ![resttree](res/screenshot.png)
 
 ## Speed
 
-@SPEED@
+Drive C: of a laptop (Core i5-8250U, 256 GB NVMe SSD) with 1.46 million files in 275,000 folders. Both programs with administrator rights and the same
+switches, taking turns, timed from process start to exit while other programs used about half of the processor:
+
+| | WizTree 4.34 | resttree |
+|---|---|---|
+| Scan of a drive that was scanned before | 9.3 s, 8.9 s | **0.52 s, 0.57 s** |
+| First scan of the drive | 9.3 s, 8.9 s | **4.2 s, 3.9 s** |
+| Scan and a CSV file with all 1.7 million rows | 15.0 s | **1.1 s** |
+| Window on the screen (median of 5) | 1731 ms | **48 ms** |
+| Most memory used | 800 MB | **273 MB** |
+
+The first scan has to read the whole file table, and on that drive the table alone takes about 3 seconds to read, whatever program does it.
+
+**Checked against WizTree:** of 1,771,604 entries, 1,766,662 agreed in size, allocated size, attributes and folder totals. Most of the rest are hard links whose
+space WizTree books under another of their names, folders that contain such links, and files that changed between the two scans.
 
 ## Use
 
@@ -37,18 +51,20 @@ resttree /help
 ## How it is so fast
 
 1. **First scan of a drive.** It reads the NTFS file table itself (`$MFT`), not the folders. The table's own bitmap says which records are in use, and only
-   those clusters are read: 32 requests in flight, straight from the disk, and parsed by all processors while the next ones arrive.
+   those clusters are read: 32 requests in flight, past the file cache, and parsed by all processors while the next ones arrive.
 2. **Every later scan.** The result is kept in a snapshot. NTFS's change journal says which files changed since; only their records are read again. Files that
    stay open while they grow are noted in the journal only once, so they are remembered and read every time.
 3. **One flat array.** The tree is numbered breadth first: a folder's children are one block of memory and parents come first. Adding up 1.7 million sizes is
    one pass, drawing touches only what is visible, and nothing is sorted before you look at it.
 
-The snapshot lies in `C:\ProgramData\resttree` (about 80 bytes per file) and only administrators can read it, because it holds every file name.
+The snapshot lies in `C:\ProgramData\resttree` (about 85 bytes per file: 150 MB for the drive above) and only administrators can read it, because it holds
+every file name.
 
 ## Limits
 
 - NTFS drives with administrator rights get the fast path. Other file systems, network paths and runs without the rights use the folder walk.
 - The first scan is bound by the drive. When the change journal has overflowed since the last scan, the next one is a first scan again.
+- Without administrator rights, files that Windows itself keeps compressed show too little allocated space (`C:\Windows` here: 7.4 instead of 14.1 GB).
 - When a file has several hard links, its space counts once; which of the links gets it can differ from WizTree's choice.
 - Not there: duplicate search, live updates while the window is open, printing.
 
