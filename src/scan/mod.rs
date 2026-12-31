@@ -24,17 +24,18 @@ pub fn scan(target: &str, full: bool, progress: &Progress) -> Result<Scan, Strin
     finish(); // a snapshot still being written would be read half old
     let done = |index, how| Ok(Scan { index, how, seconds: t.elapsed().as_secs_f64() });
     if target.ends_with(".img") {
-        let table = mft::Table::open_image(target).map_err(|e| format!("Cannot open {target} (error {e})."))?;
-        let found = mft::scan(&table, r"C:\".encode_utf16().collect(), true, progress)?;
+        let mut table = mft::Table::open_image(target).map_err(|e| format!("Cannot open {target} (error {e})."))?;
+        let found = mft::scan(&mut table, r"C:\".encode_utf16().collect(), true, progress)?;
         return done(Arc::new(found.index), found.how);
     }
-    if let Some(drive) = drive_letter(target) && let Ok(table) = mft::Table::open(drive) {
-        match mft::scan(&table, format!(r"{drive}:\").encode_utf16().collect(), full, progress) {
+    if let Some(drive) = drive_letter(target) && let Ok(mut table) = mft::Table::open(drive) {
+        match mft::scan(&mut table, format!(r"{drive}:\").encode_utf16().collect(), full, progress) {
             Ok(found) => {
                 let index = Arc::new(found.index);
                 let result = done(index.clone(), found.how);
-                if let Some(k) = found.keep.filter(|k| k.due) {
-                    let write = move || { let _ = snapshot::save(&table, &k.journal, k.usn, k.full, &k.parts, &index.names, &k.open); }; // without it the next scan is a full one
+                if let Some(k) = found.keep {
+                    // also when nothing is to be written: giving back some 70 MB takes time too, and the window should not wait for it
+                    let write = move || if k.due { let _ = snapshot::save(&table, &k, &index); }; // without it the next scan is a full one
                     *SAVING.lock().unwrap_or_else(|e| e.into_inner()) = std::thread::Builder::new().spawn(write).ok();
                 }
                 return result;

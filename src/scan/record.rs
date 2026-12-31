@@ -131,17 +131,19 @@ pub fn join(mut pieces: Vec<Piece>, out: &mut Vec<Entry>) {
     }
 }
 
-/// Numbers of the other records in a file's attribute list (its content, resident or read from the disk).
-pub fn list_records(list: &[u8], own: u32) -> Vec<u32> {
+/// The other records in a file's attribute list, as (number, sequence number). None: the list is damaged or only partly written.
+pub fn list_records(list: &[u8], own: u32) -> Option<Vec<(u32, u16)>> {
     let (mut o, mut out) = (0, vec![]);
-    while let (Some(len), Some(r)) = (u16_at(list, o + 4), u64_at(list, o + 0x10)) {
-        if len < 0x18 { break; }
-        if let Ok(r) = u32::try_from(r & RECORD_MASK) && r != own { out.push(r); }
-        o += len as usize;
+    while o < list.len() {
+        let (kind, len, r) = (u32_at(list, o)?, u16_at(list, o + 4)? as usize, u64_at(list, o + 0x10)?);
+        if len < 0x18 || o + len > list.len() || kind < 0x10 || kind & 15 != 0 { return None; }
+        let id = u32::try_from(r & RECORD_MASK).ok()?;
+        if id != own { out.push((id, (r >> 48) as u16)); }
+        o += len;
     }
     out.sort_unstable();
     out.dedup();
-    out
+    Some(out)
 }
 
 /// Decodes a run list into (first cluster, clusters); holes are left out with cluster u64::MAX. None: damaged.
@@ -263,5 +265,14 @@ pub mod tests {
         for n in 0..64 { let mut b = good.clone(); b.truncate(n * 16); let _ = in_use(&b) && fixup(&mut b).is_some() && read(&b, &mut Record::default()); }
         assert_eq!(runs(&[0x11, 2, 0x10, 0x01, 3, 0x11, 1, 0xFF, 0]), Some(vec![(0x10, 2), (u64::MAX, 3), (0xF, 1)]));
         assert_eq!((runs(&[0x09]), runs(&[0x11, 1]), runs(&[0x11, 1, 0xFF]), runs(&[0x91, 1])), (None, None, None, None));
+    }
+
+    #[test]
+    fn attribute_lists_are_checked() {
+        let entry = |kind: u32, r: u64| { let mut e = vec![0u8; 0x20]; e[..4].copy_from_slice(&kind.to_le_bytes()); e[4] = 0x20; e[0x10..0x18].copy_from_slice(&r.to_le_bytes()); e };
+        let list = [entry(0x10, 50 | 1 << 48), entry(0x30, 90 | 7 << 48), entry(0x80, 90 | 7 << 48), entry(0x80, 70 | 2 << 48)].concat();
+        assert_eq!(list_records(&list, 50), Some(vec![(70, 2), (90, 7)]));
+        assert_eq!(list_records(&[list, vec![0; 0x20]].concat(), 50), None, "the new end has not reached the disk");
+        assert_eq!(list_records(&[1, 2, 3], 50), None);
     }
 }

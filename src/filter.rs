@@ -38,8 +38,10 @@ impl Filter {
     /// `include` / `exclude` as typed; empty = no restriction. Err: what is wrong with the text, for the user.
     pub fn parse(include: &str, exclude: &str) -> Result<Self, String> { Ok(Self { include: groups(include)?, exclude: groups(exclude)? }) }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool { self.include.is_empty() && self.exclude.is_empty() }
 
+    #[cfg(test)]
     pub fn matches(&self, index: &Index, node: u32) -> bool { self.matches_at(index, node, &mut Paths::new(index)) }
 
     /// `matches` for many nodes in a row: `paths` keeps the folder path between them.

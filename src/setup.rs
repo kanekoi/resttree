@@ -1,16 +1,18 @@
 //! `/install`: copies the program where only administrators can change it and registers a task that starts it with administrator rights,
 //! so it opens at once instead of asking every time. Asked for by the person, never done by itself; `/uninstall` takes all of it back.
+use crate::util::known_folder;
 use std::{fs, os::windows::process::CommandExt, path::PathBuf, process::Command};
+use windows_sys::Win32::UI::Shell::{FOLDERID_CommonPrograms, FOLDERID_ProgramFiles, FOLDERID_System};
 
 const TASK: &str = "resttree";
 const NO_WINDOW: u32 = 0x0800_0000;
 
-fn folder() -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os("ProgramFiles")?).join("resttree")) }
-fn shortcut() -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os("ProgramData")?).join(r"Microsoft\Windows\Start Menu\Programs\RestTree.lnk")) }
+fn folder() -> Option<PathBuf> { Some(known_folder(&FOLDERID_ProgramFiles)?.join("resttree")) }
+fn shortcut() -> Option<PathBuf> { Some(known_folder(&FOLDERID_CommonPrograms)?.join("RestTree.lnk")) }
 
 /// A program of Windows by its full path: an elevated process must not look for it in the current folder or in PATH.
 fn system(program: &str) -> Command {
-    let mut c = Command::new(PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32").join(program));
+    let mut c = Command::new(known_folder(&FOLDERID_System).unwrap_or_else(|| r"C:\Windows\System32".into()).join(program));
     c.creation_flags(NO_WINDOW);
     c
 }

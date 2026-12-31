@@ -119,6 +119,7 @@ impl<'a> NameWriter<'a> {
         Some((at, len as u16))
     }
 
+    #[cfg(test)]
     pub fn push_units(&mut self, s: &[u16]) -> Option<(u32, u16)> {
         self.push(unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2) })
     }
@@ -228,23 +229,15 @@ impl Index {
     }
 
     /// Whether the node's path begins with `prefix`.
+    #[cfg(test)]
     pub fn path_starts(&self, i: u32, prefix: &[u16]) -> bool { self.path(i).starts_with(prefix) }
 
+    #[cfg(test)]
     /// The extension without the dot, as written; empty for none, for folders and for names such as `.gitignore` it is what follows the dot.
     pub fn ext(&self, i: u32) -> &[u16] {
         if self.nodes[i as usize].is_dir() { return &[]; }
         let name = self.name(i);
         match name.iter().rposition(|&c| c == b'.' as u16) { Some(p) => &name[p + 1..], None => &[] }
-    }
-
-    /// Children of `i`, largest first (by allocated size, then size, then name: the order on the disk differs from scan to scan).
-    pub fn sorted_children(&self, i: u32) -> Vec<u32> {
-        let mut v: Vec<u32> = self.children(i).collect();
-        v.sort_unstable_by(|&a, &b| {
-            let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
-            (y.alloc, y.size).cmp(&(x.alloc, x.size)).then_with(|| self.name(a).cmp(self.name(b)))
-        });
-        v
     }
 }
 
@@ -303,7 +296,8 @@ pub mod tests {
         assert_eq!((s(&x.path(f)), s(x.ext(f))), (r"C:\a\b\f.txt".into(), "txt".into()));
         assert_eq!(s(&x.path(0)), r"C:\");
         assert!(x.nodes.iter().enumerate().skip(1).all(|(i, n)| (n.parent as usize) < i && x.children(n.parent).contains(&(i as u32))));
-        let order: Vec<String> = x.sorted_children(0).iter().map(|&i| s(x.name(i))).collect();
+        let mut order: Vec<String> = x.children(0).map(|i| s(x.name(i))).collect();
+        order.sort();
         assert_eq!(order, ["a", "f2.txt", "h"]);
     }
 

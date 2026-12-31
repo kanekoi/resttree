@@ -3,6 +3,19 @@
 /// UTF-16 with a terminating NUL.
 pub fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
+/// Folders of Windows. Asked from the system: environment variables can be set by any program of the user, also for the copy with rights.
+pub fn known_folder(id: &windows_sys::core::GUID) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
+    unsafe {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) == 0 && !p.is_null();
+        let path = ok.then(|| { let n = (0..).take_while(|&i| *p.add(i) != 0).count(); std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, n)).into() });
+        CoTaskMemFree(p as _);
+        path
+    }
+}
+
 /// A plain message box: for problems before there is a window.
 pub fn message(text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
