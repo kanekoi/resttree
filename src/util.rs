@@ -6,7 +6,7 @@ pub fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 /// A plain message box: for problems before there is a window.
 pub fn message(text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("WizTree-rs").as_ptr(), MB_ICONWARNING) };
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("RestTree").as_ptr(), MB_ICONWARNING) };
 }
 
 /// `1536` -> `1.5 KB` (1024 steps, one decimal), as WizTree shows sizes.

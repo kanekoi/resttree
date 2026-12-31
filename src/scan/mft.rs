@@ -310,10 +310,10 @@ fn quick(table: &Table, volume: &Handle, j: Journal, root: &[u16], progress: &Pr
     Some(Found { index, how: How::Journal, keep: Some(Keep { parts, open: c.open, journal: j, usn: c.next, full: saved.full, due }) })
 }
 
-/// Prints how long each step took when WTRS_TIMES is set.
+/// Prints how long each step took when RESTTREE_TIMES is set.
 struct Clock { on: bool, last: std::time::Instant }
 impl Clock {
-    fn new() -> Self { Self { on: std::env::var_os("WTRS_TIMES").is_some(), last: std::time::Instant::now() } }
+    fn new() -> Self { Self { on: std::env::var_os("RESTTREE_TIMES").is_some(), last: std::time::Instant::now() } }
     fn lap(&mut self, what: &str) {
         if self.on { eprintln!("  {:>5.0} ms  {what}", self.last.elapsed().as_secs_f64() * 1e3); }
         self.last = std::time::Instant::now();
@@ -324,11 +324,11 @@ impl Clock {
 mod tests {
     use super::*;
 
-    /// WTRS_IMAGE=<copy of a file table>: reads it for real and checks what must hold for any table.
+    /// RESTTREE_IMAGE=<copy of a file table>: reads it for real and checks what must hold for any table.
     #[test]
     #[ignore = "needs a copy of a file table"]
     fn image_is_read_once_and_completely() {
-        let table = Table::open_image(&std::env::var("WTRS_IMAGE").unwrap()).unwrap();
+        let table = Table::open_image(&std::env::var("RESTTREE_IMAGE").unwrap()).unwrap();
         let bits = table.bits();
         let plan = table.plan(&bits);
         let covered: usize = plan.iter().map(|r| r.len as usize / 1024).sum();
@@ -344,19 +344,19 @@ mod tests {
         assert_eq!(n, ids.len(), "a record was parsed twice");
     }
 
-    /// WTRS_IMAGE plus WTRS_CSV=<WizTree export of the same drive, taken with /exportmftrecno=1>: every file must agree.
+    /// RESTTREE_IMAGE plus RESTTREE_CSV=<WizTree export of the same drive, taken with /exportmftrecno=1>: every file must agree.
     #[test]
     #[ignore = "needs a copy of a file table and WizTree's export of the same moment"]
     fn agrees_with_wiztree() {
         use std::{collections::HashMap, io::{BufRead, BufReader}};
-        let table = Table::open_image(&std::env::var("WTRS_IMAGE").unwrap()).unwrap();
+        let table = Table::open_image(&std::env::var("RESTTREE_IMAGE").unwrap()).unwrap();
         let x = scan(&table, r"C:\".encode_utf16().collect(), true, &Progress::default()).unwrap().index;
-        let cut = std::env::var("WTRS_BEFORE").unwrap(); // compare files last modified before this moment only
+        let cut = std::env::var("RESTTREE_BEFORE").unwrap(); // compare files last modified before this moment only
         let mut ours: HashMap<(u32, u32, String), u32> = (0..x.nodes.len() as u32).map(|i| { let n = &x.nodes[i as usize]; ((n.id, if i == 0 { 0 } else { x.nodes[n.parent as usize].id }, String::from_utf16_lossy(x.name(i))), i) }).collect();
         let mut bad: HashMap<&str, (usize, u64, Vec<String>)> = HashMap::new();
         let mut note = |kind: &'static str, bytes: u64, text: String| { let e = bad.entry(kind).or_default(); e.0 += 1; e.1 += bytes; if e.2.len() < 6 { e.2.push(text.chars().take(230).collect()); } };
         let (mut rows, mut same) = (0, 0);
-        for line in BufReader::new(std::fs::File::open(std::env::var("WTRS_CSV").unwrap()).unwrap()).split(b'\n').skip(2) {
+        for line in BufReader::new(std::fs::File::open(std::env::var("RESTTREE_CSV").unwrap()).unwrap()).split(b'\n').skip(2) {
             let line = String::from_utf8_lossy(&line.unwrap()).trim_end().to_string();
             let Some(q) = line.rfind("\",") else { continue };
             let (path, f) = (&line[1..q], line[q + 2..].split(',').collect::<Vec<_>>());
@@ -392,7 +392,7 @@ mod tests {
     #[test]
     #[ignore = "timing, needs a copy of a file table"]
     fn tree_speed() {
-        let table = Table::open_image(&std::env::var("WTRS_IMAGE").unwrap()).unwrap();
+        let table = Table::open_image(&std::env::var("RESTTREE_IMAGE").unwrap()).unwrap();
         let names = name_room(table.records()).unwrap();
         let (mut parts, pieces) = table.read(&names, &Progress::default()).unwrap();
         let best = |f: &mut dyn FnMut()| (0..12).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 }).fold(f64::MAX, f64::min);

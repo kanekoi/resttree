@@ -143,27 +143,22 @@ impl Index {
     /// Builds the tree from the entries of all scanner threads. `root_id` is the id of the scanned folder; ids are below `ids`.
     /// Entries whose parent chain does not reach the root (torn or orphaned records) are left out.
     pub fn build(parts: &[Vec<Entry>], names: Names, root: Vec<u16>, root_id: u32, ids: usize) -> Self {
-        let mut last = std::time::Instant::now(); let on = std::env::var_os("WTRS_LAPS").is_some(); let mut lap = |w: &str| { if on { eprint!("{w} {:.0}  ", last.elapsed().as_secs_f64() * 1e3); } last = std::time::Instant::now(); };
         let blocks: Vec<&[Entry]> = parts.iter().flat_map(|p| p.chunks(1 << 14)).collect();
         let belongs = |e: &&Entry| (e.parent as usize) < ids && e.id != root_id;
         // where each folder's children lie in `kids`: count them, add up, then drop every entry into its folder's range
         let mut end: Vec<AtomicU32> = (0..ids).map(|_| AtomicU32::new(0)).collect();
         parallel(blocks.len(), 1, |r| for e in blocks[r].iter().copied().flatten().filter(belongs) { end[e.parent as usize].fetch_add(1, Relaxed); });
-        lap("count");
         let mut total = 0;
         let start: Vec<AtomicU32> = end.iter_mut().map(|c| { let at = total; total += *c.get_mut(); *c.get_mut() = at; AtomicU32::new(at) }).collect();
-        lap("sum");
         let mut kids: Vec<&Entry> = Vec::with_capacity(total as usize);
         let kids_at = Shared(kids.as_mut_ptr());
         // SAFETY: fetch_add hands out every place below `total` exactly once, so all of `kids` is written, by one thread each
         parallel(blocks.len(), 1, |r| for e in blocks[r].iter().copied().flatten().filter(belongs) { unsafe { kids_at.at(end[e.parent as usize].fetch_add(1, Relaxed) as usize).write(e) }; });
         unsafe { kids.set_len(total as usize) };
 
-        lap("kids");
         let mut nodes: Vec<Node> = Vec::with_capacity(total as usize + 1);
         let root_entry = parts.iter().flatten().find(|e| e.id == root_id);
         nodes.push(Node { flags: DIR, id: root_id, attrs: root_entry.map_or(0, |e| e.attrs), mtime: root_entry.map_or(0, |e| e.mtime), ..Default::default() });
-        lap("root");
         let node = Shared(nodes.as_mut_ptr());
         // Level by level. A folder's range is taken by whoever swaps it out first, so damaged parent cycles end by themselves.
         // SAFETY for both blocks: a thread writes only the nodes of its own range, or the children of those, which are nobody else's;
@@ -191,7 +186,6 @@ impl Index {
             });
             levels.push(from..len);
         }
-        lap("nodes");
         // sizes, counts and dates: from the deepest level up, every folder adds up its own children
         for level in levels.iter().rev().skip(1) {
             parallel(level.len(), 1 << 10, |r| for i in r {
@@ -206,7 +200,6 @@ impl Index {
             });
         }
         unsafe { nodes.set_len(len) };
-        lap("rollup"); if on { eprintln!("levels {}", levels.len()); }
         Self { nodes, names, root, volume: Volume::default(), skipped: 0 }
     }
 

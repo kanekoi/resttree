@@ -1,10 +1,10 @@
-//! Command line. The export switches are WizTree's, so scripts written for it work: wiztree-rs "C:" /export="out.csv" /admin=1
+//! Command line. The export switches are WizTree's, so scripts written for it work: resttree "C:" /export="out.csv" /admin=1
 use crate::{export::{self, Order}, filter::Filter, scan, util::wide};
 use std::{path::Path, ptr::{null, null_mut}};
 use windows_sys::Win32::{Foundation::*, Security::*, System::{Console::*, Threading::*}, UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL}};
 
-const HELP: &str = "wiztree-rs [drive or folder] [/admin=0]          open the window
-wiztree-rs <drive or folder> /export=<file.csv>  scan and write a CSV file, with these options:
+const HELP: &str = "resttree [drive or folder] [/admin=0]          open the window
+resttree <drive or folder> /export=<file.csv>  scan and write a CSV file, with these options:
   /filter=<text> /filterexclude=<text>           only matching files (same language as the File View)
   /exportfiles=0|1 /exportfolders=0|1            leave out files or folders
   /exportmaxdepth=<n>                            0 = everything

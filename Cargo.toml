@@ -1,5 +1,5 @@
 [package]
-name = "wiztree-rs"
+name = "resttree"
 version = "0.1.0"
 edition = "2024"
 description = "Disk usage analyzer for Windows: NTFS file table scan, folder tree, largest files, file types and treemap"

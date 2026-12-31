@@ -8,8 +8,8 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "FileDescription", "WizTree-rs disk usage analyzer"
-      VALUE "ProductName", "wiztree-rs"
+      VALUE "FileDescription", "RestTree disk usage analyzer"
+      VALUE "ProductName", "resttree"
       VALUE "FileVersion", "0.1.0"
       VALUE "ProductVersion", "0.1.0"
     END

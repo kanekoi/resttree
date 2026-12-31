@@ -8,7 +8,7 @@ use crate::{index::*, util::wide};
 use std::{fs, io::{Read, Write}, path::PathBuf, ptr::null_mut, sync::atomic::{AtomicUsize, Ordering::Relaxed}};
 use windows_sys::Win32::{Foundation::*, Security::*, Storage::FileSystem::*, System::Ioctl::*};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"WTRSv001");
+const MAGIC: u64 = u64::from_le_bytes(*b"RESTv001");
 /// How long after a change its record may still be missing on the disk: Windows writes the table back lazily.
 const SETTLE: i64 = 180 * 10_000_000;
 
@@ -148,12 +148,12 @@ struct Head { magic: u64, serial: u64, journal: u64, usn: i64, full: u64, entrie
 /// A snapshot file that fits the volume, its head read.
 pub struct Saved { path: PathBuf, head: Head, pub open: Marks, pub journal: u64, pub usn: i64, /** when the whole table was last read, seconds since 1970 */ pub full: u64 }
 
-/// The folder for snapshots: %ProgramData%\wiztree-rs, open to administrators only because it lists every file name of the PC.
+/// The folder for snapshots: %ProgramData%\resttree, open to administrators only because it lists every file name of the PC.
 /// None when someone else made a folder of that name.
 fn folder() -> Option<PathBuf> {
     #[link(name = "advapi32")]
     unsafe extern "system" { fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text: *const u16, revision: u32, out: *mut PSECURITY_DESCRIPTOR, len: *mut u32) -> i32; }
-    let dir = PathBuf::from(std::env::var_os("ProgramData")?).join("wiztree-rs");
+    let dir = PathBuf::from(std::env::var_os("ProgramData")?).join("resttree");
     let path = wide(dir.to_str()?);
     unsafe {
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
@@ -300,7 +300,7 @@ mod tests {
     fn journal_scan_equals_full_scan() {
         use super::super::{How, Progress, mft};
         use std::collections::HashMap;
-        let dir = std::env::temp_dir().join("wiztree-rs-selftest");
+        let dir = std::env::temp_dir().join("resttree-selftest");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("moves/deep")).unwrap();
         let file = |name: &str, n: usize| fs::write(dir.join(name), vec![7u8; n]).unwrap();
