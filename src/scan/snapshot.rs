@@ -12,7 +12,7 @@ const MAGIC: u64 = u64::from_le_bytes(*b"RESTv001");
 /// How long after a change its record may still be missing on the disk: Windows writes the table back lazily. The last part of the journal
 /// counts as recent whatever its time says, because the clock may have been set meanwhile.
 const SETTLE: i64 = 180 * 10_000_000;
-const TAIL: i64 = 8 << 20;
+const TAIL: i64 = 1 << 20;
 
 /// Now, in seconds since 1970.
 pub fn seconds() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
