@@ -173,6 +173,9 @@ fn folder() -> Option<PathBuf> {
     }
 }
 
+/// Deletes every saved scan.
+pub fn forget() { if let Some(dir) = folder() { let _ = fs::remove_dir_all(dir); } }
+
 fn file(serial: u64) -> Option<PathBuf> { Some(folder()?.join(format!("{serial:016x}.snap"))) }
 
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, size_of_val(v)) } }

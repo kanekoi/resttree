@@ -89,6 +89,7 @@ impl Seen {
     fn new() -> Self { Self((0..(1u64 << 32) / Self::CHUNK).map(|_| OnceLock::new()).collect()) }
     /// Marks the file; true when it was marked before.
     fn again(&self, file_id: u64) -> bool {
+        if file_id == 0 { return false; } // not a real NTFS: some drivers only claim to be one
         let record = file_id & 0xFFFF_FFFF_FFFF;
         let Some(chunk) = self.0.get((record / Self::CHUNK) as usize) else { return false };
         let bits = chunk.get_or_init(|| (0..Self::CHUNK / 64).map(|_| AtomicU64::new(0)).collect());

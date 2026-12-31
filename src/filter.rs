@@ -314,7 +314,7 @@ fn by_folder(index: &Index, a: u32, b: u32) -> Ordering {
     let up = |i: u32| index.nodes[i as usize].parent;
     let (mut x, mut y, mut cx, mut cy) = (up(a), up(b), NONE, NONE);
     while x != y { if x > y { cx = x; x = up(x); } else { cy = y; y = up(y); } }
-    match (cx, cy) { (NONE, NONE) => by_name(index, a, b), (NONE, _) => Ordering::Less, (_, NONE) => Ordering::Greater, _ => by_name(index, cx, cy) }
+    match (cx, cy) { (NONE, NONE) => by_name(index, a, b), (NONE, _) => Ordering::Less, (_, NONE) => Ordering::Greater, _ => by_name(index, cx, cy).then(cx.cmp(&cy)) }
 }
 
 /// The first `max` matches in the wanted order, and the totals of ALL matches.
