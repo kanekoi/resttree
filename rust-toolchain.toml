@@ -1,0 +1,3 @@
+# this PC has no MSVC linker; the GNU toolchain links with msys2's gcc (C:\msys64\ucrt64\bin must be on PATH)
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"
