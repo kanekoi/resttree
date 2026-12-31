@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-#![allow(dead_code)]
+mod cli;
 mod export;
 mod filter;
 mod index;
@@ -10,5 +10,9 @@ mod ui;
 mod util;
 
 fn main() {
-    ui::run(std::env::args().nth(1));
+    let code = match cli::parse(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())) {
+        Ok(args) => cli::run(&args).unwrap_or_else(|| { ui::run(args.target); scan::finish(); 0 }),
+        Err(e) => { eprintln!("{e}"); util::message(&e); 2 }
+    };
+    std::process::exit(code);
 }

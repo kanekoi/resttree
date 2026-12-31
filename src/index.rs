@@ -74,6 +74,17 @@ impl Names {
         (!base.is_null()).then_some(Self { base, next: AtomicU32::new(0), limit })
     }
 
+    /// Like `new`, with the first `units` units ready to be filled through `address`; writers go on behind them.
+    pub fn with(units: u32, room: u64) -> Option<Self> {
+        let mut names = Self::new(room.max(units as u64 * 2))?;
+        let used = units.next_multiple_of(BLOCK);
+        if used > names.limit || units > 0 && unsafe { VirtualAlloc(names.base as _, used as usize * 2, MEM_COMMIT, PAGE_READWRITE) }.is_null() { return None; }
+        *names.next.get_mut() = used;
+        Some(names)
+    }
+
+    pub fn address(&self) -> usize { self.base as usize }
+
     pub fn get(&self, at: u32, len: u16) -> &[u16] {
         debug_assert!(at as u64 + len as u64 <= self.limit as u64);
         unsafe { std::slice::from_raw_parts(self.base.add(at as usize), len as usize) }
@@ -99,7 +110,7 @@ impl<'a> NameWriter<'a> {
         let len = (utf16le.len() / 2) as u32;
         if self.end - self.at < len {
             let units = BLOCK.max(len.next_multiple_of(BLOCK));
-            let at = self.names.next.fetch_update(Relaxed, Relaxed, |n| n.checked_add(units).filter(|&e| e <= self.names.limit)).ok()?;
+            let at = self.names.next.try_update(Relaxed, Relaxed, |n| n.checked_add(units).filter(|&e| e <= self.names.limit)).ok()?;
             let p = unsafe { VirtualAlloc(self.names.base.add(at as usize) as _, units as usize * 2, MEM_COMMIT, PAGE_READWRITE) };
             if p.is_null() { return None; }
             (self.at, self.end) = (at, at + units);
@@ -135,57 +146,71 @@ impl Index {
     /// Builds the tree from the entries of all scanner threads. `root_id` is the id of the scanned folder; ids are below `ids`.
     /// Entries whose parent chain does not reach the root (torn or orphaned records) are left out.
     pub fn build(parts: &[Vec<Entry>], names: Names, root: Vec<u16>, root_id: u32, ids: usize) -> Self {
-        // children per folder id, then where each folder's children start in `kids`
-        let mut start = vec![0u32; ids + 1];
-        for p in parts { for e in p { if (e.parent as usize) < ids && e.id != root_id { start[e.parent as usize + 1] += 1; } } }
-        for i in 1..=ids { start[i] += start[i - 1]; }
-        let total = start[ids] as usize;
-        let mut kids: Vec<(u32, u32)> = vec![(0, 0); total]; // (part, entry)
-        let mut fill = start.clone();
-        for (pi, p) in parts.iter().enumerate() {
-            for (ei, e) in p.iter().enumerate() {
-                if (e.parent as usize) < ids && e.id != root_id {
-                    let f = &mut fill[e.parent as usize];
-                    kids[*f as usize] = (pi as u32, ei as u32);
-                    *f += 1;
-                }
-            }
-        }
-        drop(fill);
-        let mut nodes: Vec<Node> = Vec::with_capacity(total + 1);
+        let mut last = std::time::Instant::now(); let on = std::env::var_os("WTRS_LAPS").is_some(); let mut lap = |w: &str| { if on { eprint!("{w} {:.0}  ", last.elapsed().as_secs_f64() * 1e3); } last = std::time::Instant::now(); };
+        let blocks: Vec<&[Entry]> = parts.iter().flat_map(|p| p.chunks(1 << 14)).collect();
+        let belongs = |e: &&Entry| (e.parent as usize) < ids && e.id != root_id;
+        // where each folder's children lie in `kids`: count them, add up, then drop every entry into its folder's range
+        let mut end: Vec<AtomicU32> = (0..ids).map(|_| AtomicU32::new(0)).collect();
+        parallel(blocks.len(), 1, |r| for e in blocks[r].iter().copied().flatten().filter(belongs) { end[e.parent as usize].fetch_add(1, Relaxed); });
+        lap("count");
+        let mut total = 0;
+        let start: Vec<AtomicU32> = end.iter_mut().map(|c| { let at = total; total += *c.get_mut(); *c.get_mut() = at; AtomicU32::new(at) }).collect();
+        lap("sum");
+        let mut kids: Vec<&Entry> = Vec::with_capacity(total as usize);
+        let kids_at = Shared(kids.as_mut_ptr());
+        // SAFETY: fetch_add hands out every place below `total` exactly once, so all of `kids` is written, by one thread each
+        parallel(blocks.len(), 1, |r| for e in blocks[r].iter().copied().flatten().filter(belongs) { unsafe { kids_at.at(end[e.parent as usize].fetch_add(1, Relaxed) as usize).write(e) }; });
+        unsafe { kids.set_len(total as usize) };
+
+        lap("kids");
+        let mut nodes: Vec<Node> = Vec::with_capacity(total as usize + 1);
         let root_entry = parts.iter().flatten().find(|e| e.id == root_id);
         nodes.push(Node { flags: DIR, id: root_id, attrs: root_entry.map_or(0, |e| e.attrs), mtime: root_entry.map_or(0, |e| e.mtime), ..Default::default() });
-        // breadth first: a folder's children are appended in one go. A folder is entered once, so damaged parent cycles never start.
-        let mut at = 0;
-        while at < nodes.len() {
-            let n = nodes[at];
-            if n.is_dir() && (n.id as usize) < ids {
-                let (a, b) = (start[n.id as usize] as usize, start[n.id as usize + 1] as usize);
-                start[n.id as usize] = b as u32; // entered: a second name of the same folder shows no children twice
-                nodes[at].first_child = nodes.len() as u32;
-                nodes[at].child_count = (b.max(a) - a) as u32;
-                nodes.extend(kids[a..b.max(a)].iter().map(|&(p, e)| {
-                    let e = &parts[p as usize][e as usize];
-                    Node { size: e.size, alloc: e.alloc, parent: at as u32, name: e.name, name_len: e.name_len, flags: e.flags, mtime: e.mtime, attrs: e.attrs, id: e.id, ..Default::default() }
-                }));
-            }
-            at += 1;
+        lap("root");
+        let node = Shared(nodes.as_mut_ptr());
+        // Level by level. A folder's range is taken by whoever swaps it out first, so damaged parent cycles end by themselves.
+        // SAFETY for both blocks: a thread writes only the nodes of its own range, or the children of those, which are nobody else's;
+        // `len` never passes `total + 1` because every place in `kids` is taken at most once.
+        let (mut levels, mut len) = (vec![0..1usize], 1usize);
+        while let Some(level) = levels.last().cloned().filter(|l| !l.is_empty()) {
+            parallel(level.len(), 1 << 10, |r| for i in r {
+                let n = unsafe { &mut *node.at(level.start + i) };
+                if n.is_dir() && (n.id as usize) < ids {
+                    let to = end[n.id as usize].load(Relaxed);
+                    n.first_child = start[n.id as usize].swap(to, Relaxed); // for now: where its entries lie in `kids`
+                    n.child_count = to - n.first_child;
+                }
+            });
+            let from = len;
+            let firsts: Vec<u32> = level.clone().map(|i| { let at = len as u32; len += unsafe { (*node.at(i)).child_count } as usize; at }).collect();
+            parallel(level.len(), 1 << 8, |r| for i in r {
+                let n = unsafe { &mut *node.at(level.start + i) };
+                let entries = &kids[n.first_child as usize..(n.first_child + n.child_count) as usize];
+                n.first_child = firsts[i];
+                for (k, e) in entries.iter().enumerate() {
+                    if let Some(ahead) = entries.get(k + 12) { prefetch(*ahead); }
+                    unsafe { node.at(firsts[i] as usize + k).write(Node { size: e.size, alloc: e.alloc, parent: (level.start + i) as u32, name: e.name, name_len: e.name_len, flags: e.flags, mtime: e.mtime, attrs: e.attrs, id: e.id, ..Default::default() }) };
+                }
+            });
+            levels.push(from..len);
         }
-        let mut index = Self { nodes, names, root, volume: Volume::default(), skipped: 0 };
-        index.roll_up();
-        index
-    }
-
-    /// Adds sizes, counts and dates to every folder above. Children lie after their parents, so one backwards pass is enough.
-    fn roll_up(&mut self) {
-        for i in (1..self.nodes.len()).rev() {
-            let n = self.nodes[i];
-            let p = &mut self.nodes[n.parent as usize];
-            p.size = p.size.wrapping_add(n.size);
-            if !n.is_link() { p.alloc = p.alloc.wrapping_add(n.alloc); }
-            p.mtime = p.mtime.max(n.mtime);
-            if n.is_dir() { p.files += n.files; p.folders += n.folders + 1; } else { p.files += 1; }
+        lap("nodes");
+        // sizes, counts and dates: from the deepest level up, every folder adds up its own children
+        for level in levels.iter().rev().skip(1) {
+            parallel(level.len(), 1 << 10, |r| for i in r {
+                let n = unsafe { &mut *node.at(level.start + i) };
+                for c in n.first_child..n.first_child + n.child_count {
+                    let c = unsafe { &*node.at(c as usize) };
+                    n.size = n.size.wrapping_add(c.size);
+                    if !c.is_link() { n.alloc = n.alloc.wrapping_add(c.alloc); }
+                    n.mtime = n.mtime.max(c.mtime);
+                    if c.is_dir() { n.files += c.files; n.folders += c.folders + 1; } else { n.files += 1; }
+                }
+            });
         }
+        unsafe { nodes.set_len(len) };
+        lap("rollup"); if on { eprintln!("levels {}", levels.len()); }
+        Self { nodes, names, root, volume: Volume::default(), skipped: 0 }
     }
 
     pub fn name(&self, i: u32) -> &[u16] {
@@ -212,6 +237,9 @@ impl Index {
         out
     }
 
+    /// Whether the node's path begins with `prefix`.
+    pub fn path_starts(&self, i: u32, prefix: &[u16]) -> bool { self.path(i).starts_with(prefix) }
+
     /// The extension without the dot, as written; empty for none, for folders and for names such as `.gitignore` it is what follows the dot.
     pub fn ext(&self, i: u32) -> &[u16] {
         if self.nodes[i as usize].is_dir() { return &[]; }
@@ -219,12 +247,39 @@ impl Index {
         match name.iter().rposition(|&c| c == b'.' as u16) { Some(p) => &name[p + 1..], None => &[] }
     }
 
-    /// Children of `i`, largest first (by allocated size, then size, then name order on disk).
+    /// Children of `i`, largest first (by allocated size, then size, then name: the order on the disk differs from scan to scan).
     pub fn sorted_children(&self, i: u32) -> Vec<u32> {
         let mut v: Vec<u32> = self.children(i).collect();
-        v.sort_unstable_by_key(|&c| { let n = &self.nodes[c as usize]; (std::cmp::Reverse(n.alloc), std::cmp::Reverse(n.size), c) });
+        v.sort_unstable_by(|&a, &b| {
+            let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
+            (y.alloc, y.size).cmp(&(x.alloc, x.size)).then_with(|| self.name(a).cmp(self.name(b)))
+        });
         v
     }
+}
+
+/// Runs `work` over 0..n in pieces of `piece` on all processors; small jobs stay on this thread.
+pub fn parallel(n: usize, piece: usize, work: impl Fn(Range<usize>) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).min(n.div_ceil(piece));
+    if threads <= 1 { return work(0..n); }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = || loop {
+        let at = next.fetch_add(piece, Relaxed);
+        if at >= n { break; }
+        work(at..(at + piece).min(n));
+    };
+    std::thread::scope(|s| { for _ in 1..threads { s.spawn(run); } run(); });
+}
+
+/// A pointer that threads may share; each use says why its writes do not meet.
+struct Shared<T>(*mut T);
+unsafe impl<T> Sync for Shared<T> {}
+impl<T> Shared<T> { fn at(&self, i: usize) -> *mut T { self.0.wrapping_add(i) } }
+
+#[inline(always)]
+fn prefetch<T>(p: &T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe { std::arch::x86_64::_mm_prefetch(p as *const T as *const i8, std::arch::x86_64::_MM_HINT_T0) };
 }
 
 #[cfg(test)]
@@ -260,5 +315,12 @@ pub mod tests {
         assert!(x.nodes.iter().enumerate().skip(1).all(|(i, n)| (n.parent as usize) < i && x.children(n.parent).contains(&(i as u32))));
         let order: Vec<String> = x.sorted_children(0).iter().map(|&i| s(x.name(i))).collect();
         assert_eq!(order, ["a", "f2.txt", "h"]);
+    }
+
+    #[test]
+    fn folders_with_neighbouring_ids_keep_their_own_children() {
+        // folder 21 is entered before folder 20, whose children lie right before those of 21
+        let x = sample(&[(21, 5, "outer", true, 0, 0, false), (20, 21, "inner", true, 0, 0, false), (30, 20, "a", false, 1, 1, false), (31, 21, "b", false, 2, 2, false), (32, 21, "c", false, 4, 4, false)]);
+        assert_eq!((x.nodes.len(), x.nodes[0].size, x.nodes[0].files, x.nodes[0].folders), (6, 7, 3, 2));
     }
 }
