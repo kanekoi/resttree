@@ -1,8 +1,9 @@
 //! The folder tree: a flat list of the visible rows over the index, rebuilt when a folder opens or closes.
-use super::list::{self, Column, Look};
+use super::list::{self, Column, Look, Weight};
 use super::theme::*;
 use super::{App, Data, date, letters, trace};
 use crate::index::{Index, NONE};
+use crate::treemap::mix;
 use crate::util::{commas, human};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -12,7 +13,7 @@ use windows_sys::Win32::Globalization::CompareStringOrdinal;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::*;
 
-pub const COLUMNS: [Column; 9] = [("Folder", 180, false), ("% of Parent", 100, true), ("Size", 76, true), ("Allocated", 80, true), ("Items", 70, true), ("Files", 70, true), ("Folders", 66, true), ("Modified", 120, false), ("Attributes", 72, false)];
+pub const COLUMNS: [Column; 9] = [("Folder", 196, false), ("% of Parent", 124, true), ("Allocated", 86, true), ("Size", 72, true), ("Items", 70, true), ("Files", 68, true), ("Folders", 62, true), ("Modified", 118, false), ("Attributes", 68, false)];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Row { pub node: u32, pub depth: u32 }
@@ -27,7 +28,7 @@ pub struct Tree {
 }
 
 impl Default for Tree {
-    fn default() -> Self { Self { rows: vec![], open: HashSet::new(), sorted: HashMap::new(), column: 3, down: true } }
+    fn default() -> Self { Self { rows: vec![], open: HashSet::new(), sorted: HashMap::new(), column: 2, down: true } }
 }
 
 impl Tree {
@@ -87,7 +88,7 @@ fn order(x: &Index, n: u32, column: usize, down: bool) -> Vec<u32> {
     // keys first, then sort: the comparisons stay in one small block of memory
     let mut v: Vec<(u64, u64, u32)> = x.children(n).map(|c| {
         let k = &x.nodes[c as usize];
-        let key = match column { 2 => k.size, 4 => k.files as u64 + k.folders as u64, 5 => k.files as u64, 6 => k.folders as u64, 7 => k.mtime as u64, 8 => k.attrs as u64, _ => k.alloc };
+        let key = match column { 3 => k.size, 4 => k.files as u64 + k.folders as u64, 5 => k.files as u64, 6 => k.folders as u64, 7 => k.mtime as u64, 8 => k.attrs as u64, _ => k.alloc };
         (key, k.size, c)
     }).collect();
     if down { v.sort_unstable_by_key(|&(a, b, c)| (Reverse(a), Reverse(b), c)); } else { v.sort_unstable(); }
@@ -100,8 +101,8 @@ pub fn cell(x: &Index, node: u32, column: usize) -> Vec<u16> {
     match column {
         0 => if node == 0 { x.root.clone() } else { x.name(node).to_vec() },
         1 => units(&list::percent(of_parent(x, node))),
-        2 => units(&human(n.size)),
-        3 => units(&human(n.alloc)),
+        2 => units(&human(n.alloc)),
+        3 => units(&human(n.size)),
         4 => count(n.files as u64 + n.folders as u64),
         5 => count(n.files as u64),
         6 => count(n.folders as u64),
@@ -116,31 +117,32 @@ fn of_parent(x: &Index, node: u32) -> f64 {
     list::share(n.alloc, x.nodes[n.parent as usize].alloc)
 }
 
-const STEP: i32 = 16; // indent per level
+const STEP: i32 = 14; // indent per level
+const EDGE: i32 = 10; // left of the first arrow
 
-fn draw_cell(a: &App, x: &Index, l: &Look, row: Row, column: usize, r: RECT) {
+fn draw_cell(a: &App, d: &Data, l: &Look, row: Row, column: usize, r: RECT) {
+    let x = &d.scan.index;
     if column == 1 { return list::cell_bar(l, r, of_parent(x, row.node)); }
-    if column > 0 { return list::cell_text(l, r, &cell(x, row.node, column), COLUMNS[column].2, column > 3); }
-    let (n, g) = (&x.nodes[row.node as usize], a.gfx.get());
-    let at = r.left + g.px(6 + STEP * row.depth as i32);
+    if column > 0 { return list::cell_text(l, r, &cell(x, row.node, column), COLUMNS[column].2, if column == 2 { Weight::Lead } else { Weight::Dim }); }
+    let (n, g) = (&x.nodes[row.node as usize], &l.g);
+    let at = r.left + g.px(EDGE + STEP * row.depth as i32);
     let clip = |left: i32, w: i32| rect(left.min(r.right), r.top, (left + g.px(w)).min(r.right), r.bottom);
-    if n.child_count > 0 {
-        let open = a.tree_state.borrow().open.contains(&row.node);
-        icon(l.dc, &g, true, clip(at, 14), if open { 0xe70d } else { 0xe76c }, if l.selected { l.t.text } else { l.t.dim });
-    }
-    icon(l.dc, &g, false, clip(at + g.px(16), 18), if n.is_dir() { 0xe8d5 } else { 0xe7c3 }, if n.is_dir() { l.t.folder } else { l.t.dim });
-    let name = cell(x, row.node, 0);
-    quick(l.dc, &g, rect(at + g.px(38), r.top, r.right - g.px(4), r.bottom), &name, l.t.text, DT_LEFT);
+    let open = n.child_count > 0 && a.tree_state.borrow().open.contains(&row.node);
+    if n.child_count > 0 { icon(l.dc, g, g.small_icons, clip(at + g.px(1), 14), if open { 0xe70d } else { 0xe76c }, if l.selected { l.t.text } else { l.t.faint }); }
+    let glyph = clip(at + g.px(17), 18);
+    // a file's glyph has the colour of its block on the map
+    if n.is_dir() { folder_icon(l.dc, g, glyph, open, l.t.folder, l.back); } else { icon(l.dc, g, g.icons, glyph, 0xe7c3, mix(d.ext.color(x, row.node), l.t.text, 40)); }
+    quick(l.dc, g, false, rect(at + g.px(40), r.top, r.right - g.px(4), r.bottom), &cell(x, row.node, 0), l.t.text, DT_LEFT);
 }
 
 /// Notifications of the tree list.
 pub fn notify(a: &App, hdr: &NMHDR) -> LRESULT {
-    let Some(d) = a.data() else { return 0 };
+    let Some(d) = a.data() else { return if hdr.code == NM_CUSTOMDRAW { list::waiting(a, unsafe { &*(hdr as *const _ as *const NMCUSTOMDRAW) }) } else { 0 } };
     let x = &d.scan.index;
     let row = |i: i32| a.tree_state.borrow().rows.get(i as usize).copied();
     unsafe {
         match hdr.code {
-            NM_CUSTOMDRAW => return list::draw(a, &*(hdr as *const _ as *const NMLVCUSTOMDRAW), COLUMNS.len(), |l, i, c, r| if let Some(w) = row(i as i32) { draw_cell(a, x, l, w, c, r) }),
+            NM_CUSTOMDRAW => return list::draw(a, &*(hdr as *const _ as *const NMLVCUSTOMDRAW), COLUMNS.len(), |l, i, c, r| if let Some(w) = row(i as i32) { draw_cell(a, &d, l, w, c, r) }),
             LVN_GETDISPINFOW => {
                 let it = &mut (*(hdr as *const _ as *mut NMLVDISPINFOW)).item;
                 if let Some(w) = row(it.iItem) { list::give_text(it, &cell(x, w.node, it.iSubItem as usize)); }
@@ -176,8 +178,8 @@ fn on_arrow(a: &App, w: Row, x: i32) -> bool {
     let mut r = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
     list::send(a.tree, LVM_GETITEMRECT, 0, &mut r as *mut _ as isize);
     let g = a.gfx.get();
-    let at = r.left + g.px(2 + STEP * w.depth as i32);
-    x >= at && x < at + g.px(18)
+    let at = r.left + g.px(EDGE - 4 + STEP * w.depth as i32);
+    x >= at && x < at + g.px(20)
 }
 
 fn find_typed(a: &App, x: &Index, f: &NMLVFINDITEMW) -> Option<usize> {

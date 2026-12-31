@@ -1,9 +1,10 @@
 //! The File View: the largest files that match the filter boxes, searched on a worker thread while typing.
-use super::list::{self, Column, Look};
+use super::list::{self, Column, Look, Weight};
 use super::theme::*;
 use super::{App, Data, WM_FOUND, date, letters, menu, post, work};
 use crate::filter::{Filter, Found, Sort, find};
 use crate::index::Index;
+use crate::treemap::mix;
 use crate::util::{commas, human, wide};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::*;
@@ -11,7 +12,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-pub const COLUMNS: [Column; 6] = [("Name", 200, false), ("Folder", 420, false), ("Size", 84, true), ("Allocated", 84, true), ("Modified", 122, false), ("Attributes", 76, false)];
+pub const COLUMNS: [Column; 6] = [("Name", 200, false), ("Folder", 420, false), ("Allocated", 92, true), ("Size", 80, true), ("Modified", 126, false), ("Attributes", 76, false)];
 const MAX: usize = 10_000;
 
 pub struct Files {
@@ -25,7 +26,7 @@ pub struct Files {
     again: bool,
 }
 
-impl Default for Files { fn default() -> Self { Self { data: None, found: Found::default(), error: None, column: 3, down: true, busy: false, again: false } } }
+impl Default for Files { fn default() -> Self { Self { data: None, found: Found::default(), error: None, column: 2, down: true, busy: false, again: false } } }
 
 pub struct Done { data: Arc<Data>, found: Result<Found, String> }
 
@@ -45,7 +46,7 @@ pub fn request(a: &App) {
         let mut f = a.files_state.borrow_mut();
         if f.busy { f.again = true; return; }
         f.busy = true;
-        ([Sort::Name, Sort::Folder, Sort::Size, Sort::Alloc, Sort::Modified][f.column.min(4)], f.down)
+        ([Sort::Name, Sort::Folder, Sort::Alloc, Sort::Size, Sort::Modified][f.column.min(4)], f.down)
     };
     let ok = work(move || {
         let found = Filter::parse(&include, &exclude).map(|f| find(&data.scan.index, &f, sort, down, MAX, folders));
@@ -98,30 +99,32 @@ fn cell(x: &Index, node: u32, column: usize) -> Vec<u16> {
     match column {
         0 => x.name(node).to_vec(),
         1 => x.path(n.parent),
-        2 => units(&human(n.size)),
-        3 => units(&human(n.alloc)),
+        2 => units(&human(n.alloc)),
+        3 => units(&human(n.size)),
         4 => units(&date(n.mtime)),
         _ => units(&letters(n.attrs)),
     }
 }
 
-fn draw_cell(l: &Look, x: &Index, node: u32, column: usize, r: RECT) {
+fn draw_cell(l: &Look, d: &Data, node: u32, column: usize, r: RECT) {
+    let (x, g) = (&d.scan.index, &l.g);
     let s = cell(x, node, column);
-    if column == 1 { return quick(l.dc, &l.g, rect(r.left + l.g.px(8), r.top, r.right - l.g.px(8), r.bottom), &s, if l.selected { l.t.text } else { l.t.dim }, DT_LEFT | DT_PATH_ELLIPSIS); }
-    if column > 0 { return list::cell_text(l, r, &s, COLUMNS[column].2, column > 3); }
-    let dir = x.nodes[node as usize].is_dir();
-    let at = r.left + l.g.px(8);
-    icon(l.dc, &l.g, false, rect(at, r.top, (at + l.g.px(18)).min(r.right), r.bottom), if dir { 0xe8d5 } else { 0xe7c3 }, if dir { l.t.folder } else { l.t.dim });
-    quick(l.dc, &l.g, rect(at + l.g.px(22), r.top, r.right - l.g.px(4), r.bottom), &s, l.t.text, DT_LEFT);
+    if column == 1 { return quick(l.dc, g, false, rect(r.left + g.px(8), r.top, r.right - g.px(8), r.bottom), &s, if l.selected { l.t.text } else { l.t.dim }, DT_LEFT | DT_PATH_ELLIPSIS); }
+    if column > 0 { return list::cell_text(l, r, &s, COLUMNS[column].2, if column == 2 { Weight::Lead } else { Weight::Dim }); }
+    let at = r.left + g.px(14);
+    let glyph = rect(at, r.top, (at + g.px(18)).min(r.right), r.bottom);
+    if x.nodes[node as usize].is_dir() { folder_icon(l.dc, g, glyph, false, l.t.folder, l.back); } else { icon(l.dc, g, g.icons, glyph, 0xe7c3, mix(d.ext.color(x, node), l.t.text, 40)); }
+    quick(l.dc, g, false, rect(at + g.px(23), r.top, r.right - g.px(4), r.bottom), &s, l.t.text, DT_LEFT);
 }
 
 pub fn notify(a: &App, hdr: &NMHDR) -> LRESULT {
-    let Some(d) = a.files_state.borrow().data.clone() else { return 0 };
+    let data = a.files_state.borrow().data.clone();
+    let Some(d) = data else { return if hdr.code == NM_CUSTOMDRAW { list::waiting(a, unsafe { &*(hdr as *const _ as *const NMCUSTOMDRAW) }) } else { 0 } };
     let x = &d.scan.index;
     let at = |i: i32| a.files_state.borrow().found.nodes.get(i as usize).copied();
     unsafe {
         match hdr.code {
-            NM_CUSTOMDRAW => return list::draw(a, &*(hdr as *const _ as *const NMLVCUSTOMDRAW), COLUMNS.len(), |l, i, c, r| if let Some(n) = at(i as i32) { draw_cell(l, x, n, c, r) }),
+            NM_CUSTOMDRAW => return list::draw(a, &*(hdr as *const _ as *const NMLVCUSTOMDRAW), COLUMNS.len(), |l, i, c, r| if let Some(n) = at(i as i32) { draw_cell(l, &d, n, c, r) }),
             LVN_GETDISPINFOW => {
                 let it = &mut (*(hdr as *const _ as *mut NMLVDISPINFOW)).item;
                 if let Some(n) = at(it.iItem) { list::give_text(it, &cell(x, n, it.iSubItem as usize)); }

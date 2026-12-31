@@ -56,6 +56,12 @@ pub fn squarify(areas: &[f64], mut r: Rect, out: &mut Vec<Rect>) -> Rect {
     r
 }
 
+/// A folder that is nearly all of its parent gets no name strip of its own: its name joins the strip above it.
+pub fn joins(x: &Index, node: u32) -> bool {
+    let n = &x.nodes[node as usize];
+    node != 0 && n.is_dir() && n.alloc > 0 && n.alloc as f64 >= x.nodes[n.parent as usize].alloc as f64 * 0.85
+}
+
 /// Draws folder `root` into a w x h picture. `color` gives a file's 0xRRGGBB. Areas follow `alloc`, or `size` when the root's `alloc` is 0.
 pub fn render(index: &Index, root: u32, w: i32, h: i32, style: &Style, color: &(dyn Fn(u32) -> u32 + Sync)) -> Map {
     render_on(index, root, w, h, style, color, std::thread::available_parallelism().map_or(1, |n| n.get()))
@@ -67,7 +73,7 @@ pub fn render_on(index: &Index, root: u32, w: i32, h: i32, style: &Style, color:
     let mut map = Map { w, h, px: vec![0; w as usize * h as usize], cells: vec![] };
     let Some(top) = index.nodes.get(root as usize) else { map.px.fill(style.back); return map };
     if map.px.is_empty() { return map; }
-    let shared = Shared { index, by_size: top.alloc == 0, style: *style, color, rest: mix(style.back, 0x808890, 90), px: map.px.as_mut_ptr(), w: w as usize };
+    let shared = Shared { index, by_size: top.alloc == 0, style: *style, color, rest: mix(style.back, 0x7c8798, 96), px: map.px.as_mut_ptr(), w: w as usize };
     let all = w as i64 * h as i64;
     // a small picture is done before other threads have started
     let threads = if all < 30_000 { 1 } else { threads.max(1) };
@@ -100,6 +106,7 @@ impl Cell {
 
 impl Map {
     /// The deepest cell under the pixel. Looks at the cells backwards, about 1 us per 1000.
+    #[cfg(test)]
     pub fn hit(&self, x: i32, y: i32) -> Option<&Cell> {
         use std::arch::x86_64::*;
         // SAFETY: SSE2 is part of x86-64, and a Cell is repr(C) with x0, y0, x1, y1 in a row
@@ -111,6 +118,7 @@ impl Map {
     }
 
     /// The cell of a node, if it is large enough to be drawn.
+    #[cfg(test)]
     pub fn cell_of(&self, node: u32) -> Option<&Cell> { self.cells.iter().find(|c| c.node == node) }
 }
 
@@ -164,7 +172,9 @@ impl<'a> Worker<'a> {
     fn folder(&mut self, mut c: Cell) {
         let s = self.s;
         let (w, h, l) = (c.x1 - c.x0, c.y1 - c.y0, s.style.label);
-        c.label = l > 0 && h >= 4 * l && w >= 4 * l;
+        // deeper folders must be larger to get a strip: it would cost them too much of their height
+        let least = l * (4 + c.depth.min(8) as i32 / 2);
+        c.label = l > 0 && h >= least && w >= least && !(c.depth > 0 && joins(s.index, c.node));
         self.cells.push(c);
         if w < 5 || h < 5 || c.depth >= DEEPEST { return self.block(&c, s.face(c.node).map_or(s.rest, s.color)); }
         // small folders have no frame: where they crowd, frames would cover more than the files and look like a grid
@@ -200,49 +210,56 @@ impl<'a> Worker<'a> {
         self.rects.truncate(r0);
     }
 
-    /// The folder's border and name strip. Large ones are lit from the top left like the blocks, so that nested folders stay apart.
+    /// The folder's name strip, calmer with every level, and around it one pixel of background that keeps folders apart.
     fn frame(&self, c: &Cell) {
-        let (s, f) = (self.s, self.s.style.frame);
-        let (light, dark) = if c.label { (mix(f, 0xffffff, 36), scale(f, 190)) } else { (f, f) };
-        s.row(c.y0, c.x0, c.x1).fill(light);
-        s.row(c.y1 - 1, c.x0, c.x1).fill(dark);
-        for y in c.y0 + 1..c.y1 - 1 { s.row(y, c.x0, c.x0 + 1)[0] = light; s.row(y, c.x1 - 1, c.x1)[0] = dark; }
+        let (s, style) = (self.s, self.s.style);
+        // softer without a strip: such folders lie close together, and hard lines would add up to a black net
+        let line = if c.label { style.back } else { mix(style.back, s.rest, 120) };
+        s.row(c.y0, c.x0, c.x1).fill(line);
+        s.row(c.y1 - 1, c.x0, c.x1).fill(line);
+        for y in c.y0 + 1..c.y1 - 1 { s.row(y, c.x0, c.x0 + 1)[0] = line; s.row(y, c.x1 - 1, c.x1)[0] = line; }
         if c.label {
-            s.fill(c.x0 + 1, c.y0 + 1, c.x1 - 1, c.y0 + s.style.label, f);
-            s.row(c.y0 + s.style.label, c.x0 + 1, c.x1 - 1).fill(scale(f, 222));
+            s.fill(c.x0 + 1, c.y0 + 1, c.x1 - 1, c.y0 + style.label, mix(style.frame, style.back, (c.depth as u32 * 24).min(144)));
+            s.row(c.y0 + style.label, c.x0 + 1, c.x1 - 1).fill(style.back);
         }
     }
 
-    /// One raised block: a cushion with its highlight up left of the middle, a light top left edge and a dark bottom right one.
+    /// One block: a soft light from the top left, a thin highlight on top, round corners, and a gap of one pixel at the right and the bottom.
     fn block(&mut self, c: &Cell, rgb: u32) {
-        let (w, h) = (c.x1 - c.x0, c.y1 - c.y0);
+        let s = self.s;
+        // the smallest blocks fade into the rest area they end in, or a folder of many small files would be coloured noise
+        let rgb = mix(rgb, s.rest, (170 - c.area()).max(0) as u32);
+        let (w, h) = (c.x1 - c.x0 - 1, c.y1 - c.y0 - 1);
         let small = w.min(h);
-        // the tiniest blocks fade into the rest area they end in, or a folder of many small files would be coloured noise
-        let rgb = mix(rgb, self.s.rest, (80 - c.area()).max(0) as u32 * 2);
+        if small < 2 { return s.fill(c.x0, c.y0, c.x1, c.y1, rgb); }
+        let gap = mix(rgb, s.style.back, (small as u32 * 20).min(256));
+        s.fill(c.x0 + w, c.y0, c.x1, c.y1, gap);
+        s.fill(c.x0, c.y0 + h, c.x0 + w, c.y1, gap);
+        if small < 7 { return s.fill(c.x0, c.y0, c.x0 + w, c.y0 + h, rgb); }
         // `lit` is the brightest tone, everything else a fraction of it: 65536 is all of it, less `fall` across and down
-        let lit = mix(rgb, 0xffffff, 50);
-        if small < 3 { return self.s.fill(c.x0, c.y0, c.x1, c.y1, scale(lit, 230)); } // as bright as a 3 pixel block on average
-        let fall = |i: i32, per: f32| { let u = (i as f32 + 0.5) * per - 0.3; (u * u * 26000.0) as u32 };
+        let lit = mix(rgb, 0xffffff, 34);
+        let fall = |i: i32, per: f32| { let u = ((i as f32 + 0.5) * per - 0.15).max(0.0); (u * u * 9000.0) as u32 };
         let (per_x, per_y) = (1.0 / w as f32, 1.0 / h as f32);
         self.shade.clear();
         self.shade.extend((0..w).map(|x| 65536 - fall(x, per_x)));
-        let edge = 256 - 8 * small.min(10) as u32; // softer on tiny blocks, or they turn into a grid
         for y in 0..h {
-            let row = self.s.row(c.y0 + y, c.x0, c.x1);
+            let row = s.row(c.y0 + y, c.x0, c.x0 + w);
             let (down, dither) = (fall(y, per_y), &DITHER[y as usize & 3]);
             for (p, f) in row.chunks_mut(4).zip(self.shade.chunks(4)) {
                 for ((p, f), d) in p.iter_mut().zip(f).zip(dither) { *p = scale(lit, (f - down + d) >> 8); }
             }
-            if y == h - 1 { for p in row { *p = scale(*p, edge); } continue; }
-            if small >= 6 {
-                if y == 0 { for p in row.iter_mut() { *p = mix(*p, 0xffffff, 44); } }
-                row[0] = mix(row[0], 0xffffff, 44);
-            }
-            let p = &mut row[w as usize - 1];
-            *p = scale(*p, edge);
+            if y == 0 && small >= 12 { for p in row { *p = mix(*p, 0xffffff, 40); } }
         }
+        if small < 14 { return; }
+        for (i, j, t) in CORNER { for (x, y) in [(i, j), (w - 1 - i, j), (i, h - 1 - j), (w - 1 - i, h - 1 - j)] {
+            let p = &mut s.row(c.y0 + y, c.x0 + x, c.x0 + x + 1)[0];
+            *p = mix(*p, s.style.back, t);
+        } }
     }
 }
+
+/// How much of the background shows in the pixels of a round corner: across, down, parts of 256.
+const CORNER: [(i32, i32, u32); 5] = [(0, 0, 226), (1, 0, 92), (0, 1, 92), (2, 0, 14), (0, 2, 14)];
 
 /// Added below the last kept digit, so that a slow gradient over a large block shows no steps.
 const DITHER: [[u32; 4]; 4] = [[0, 128, 32, 160], [192, 64, 224, 96], [48, 176, 16, 144], [240, 112, 208, 80]];
@@ -253,7 +270,7 @@ fn scale(c: u32, t: u32) -> u32 { ((c & 0xff00ff) * t >> 8 & 0xff00ff) | ((c & 0
 
 /// `a` with `t` of 256 parts of `b`.
 #[inline(always)]
-fn mix(a: u32, b: u32, t: u32) -> u32 { scale(a, 256 - t) + scale(b, t) }
+pub fn mix(a: u32, b: u32, t: u32) -> u32 { scale(a, 256 - t) + scale(b, t) }
 
 #[cfg(test)]
 mod tests {

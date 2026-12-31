@@ -24,12 +24,12 @@ pub fn scan(target: &str, full: bool, progress: &Progress) -> Result<Scan, Strin
     finish(); // a snapshot still being written would be read half old
     let done = |index, how| Ok(Scan { index, how, seconds: t.elapsed().as_secs_f64() });
     if target.ends_with(".img") {
-        let mut table = mft::Table::open_image(target).map_err(|e| format!("Cannot open {target} (error {e})."))?;
-        let found = mft::scan(&mut table, r"C:\".encode_utf16().collect(), true, progress)?;
+        let table = mft::Table::open_image(target).map_err(|e| format!("Cannot open {target} (error {e})."))?;
+        let found = mft::scan(&table, r"C:\".encode_utf16().collect(), true, progress)?;
         return done(Arc::new(found.index), found.how);
     }
-    if let Some(drive) = drive_letter(target) && let Ok(mut table) = mft::Table::open(drive) {
-        match mft::scan(&mut table, format!(r"{drive}:\").encode_utf16().collect(), full, progress) {
+    if let Some(drive) = drive_letter(target) && let Ok(table) = mft::Table::open(drive) {
+        match mft::scan(&table, format!(r"{drive}:\").encode_utf16().collect(), full, progress) {
             Ok(found) => {
                 let index = Arc::new(found.index);
                 let result = done(index.clone(), found.how);

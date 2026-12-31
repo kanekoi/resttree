@@ -47,7 +47,7 @@ pub fn show(a: &App, from: HWND, at: LPARAM) {
         DestroyMenu(m);
         match id {
             OPEN => open(a, &d, node),
-            EXPLORER => { let args = [units("/select,\""), d.scan.index.path(node), units("\""), vec![0]].concat(); run(a, w!("explorer.exe"), args.as_ptr()); }
+            EXPLORER => explorer(a, "/select,\"", &d, node),
             COPY => copy(a, &d, node),
             IN_TREE => if a.is_shown(&d) { a.show_tab(0); tree::reveal(a, node); },
             ZOOM => if a.is_shown(&d) { a.show_tab(0); map::zoom_in(a, node); },
@@ -66,7 +66,16 @@ fn run(a: &App, file: *const u16, args: *const u16) {
     if r <= 32 { a.say(match r { 2 | 3 => "It is no longer there. Press F5 to rescan.".into(), 5 => "Windows did not allow opening it.".into(), 31 => "No app is set up to open this type of file.".into(), _ => format!("It could not be opened (error {r}).") }); }
 }
 
-pub fn open(a: &App, d: &Data, node: u32) { run(a, path0(d, node).as_ptr(), null()); }
+/// Opens through Explorer: this program often has administrator rights, and what it starts itself would get them too. Explorer passes the
+/// request on to the desktop, which has the person's normal rights. Its full path, because a bare name is looked for in the current folder first.
+fn explorer(a: &App, before: &str, d: &Data, node: u32) {
+    if unsafe { GetFileAttributesW(path0(d, node).as_ptr()) } == INVALID_FILE_ATTRIBUTES { return a.say("It is no longer there. Press F5 to rescan.".into()); }
+    let Some(windows) = crate::util::known_folder(&FOLDERID_Windows) else { return };
+    let args = [units(before), d.scan.index.path(node), units("\""), vec![0]].concat();
+    run(a, wide(&windows.join("explorer.exe").to_string_lossy()).as_ptr(), args.as_ptr());
+}
+
+pub fn open(a: &App, d: &Data, node: u32) { explorer(a, "\"", d, node); }
 
 pub fn copy(a: &App, d: &Data, node: u32) {
     let p = path0(d, node);

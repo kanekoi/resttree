@@ -14,9 +14,10 @@ pub struct Extensions { pub list: Vec<ExtStat>, colors: Vec<(ExtKey, u32)> }
 pub type ExtKey = [u16; 24];
 
 /// Folders, files without an extension and all the small types.
-pub const NEUTRAL: u32 = 0x8090a0;
+pub const NEUTRAL: u32 = 0x737e8f;
+/// Alike in lightness and strength, so that no type shouts; neighbours in rank are far apart in hue.
 const PALETTE: [u32; 14] = [
-    0x4e8fd9, 0xe0883a, 0x53a868, 0xd0555a, 0x8e6fc9, 0xc9a227, 0x3fa9a5, 0xd66fa6, 0x9a7150, 0x7daa3c, 0x5b6fd6, 0x4fb0d6, 0xb0568f, 0xa39a4a,
+    0x5b93e6, 0xe0964f, 0x3fb3a6, 0x9a7fe0, 0xe0706a, 0x62b878, 0xd97bb0, 0xcdb04f, 0x6f7ddd, 0x5fb4d8, 0x9bb654, 0xb065ad, 0xab7a5a, 0x5c94a8,
 ];
 
 #[inline]

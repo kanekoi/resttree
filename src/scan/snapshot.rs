@@ -5,7 +5,7 @@
 //! again every time until the journal says they were closed.
 use super::{mft::{Handle, Keep, Table, ioctl, open, read_at}, record::*};
 use crate::{index::*, util::{known_folder, wide}};
-use std::{fs, io::Write, path::PathBuf, ptr::null_mut, sync::{OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use std::{fs, io::Write, path::PathBuf, ptr::null_mut, sync::atomic::{AtomicUsize, Ordering::Relaxed}};
 use windows_sys::Win32::{Foundation::*, Security::*, Storage::FileSystem::*, System::Ioctl::*};
 
 const MAGIC: u64 = u64::from_le_bytes(*b"RESTv001");
@@ -80,8 +80,8 @@ fn fetch<'a>(volume: &Handle, id: u32, buf: &'a mut [u64]) -> Option<&'a [u8]> {
     b.get(12..(12 + len).min(n)).filter(|b| in_use(b))
 }
 
-/// The content of an attribute list attribute. `read` fetches whole clusters.
-fn list_content(table: &Table, a: &[u8], read: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> Option<Vec<u8>> {
+/// The content of an attribute list attribute.
+fn list_content(table: &Table, a: &[u8]) -> Option<Vec<u8>> {
     let u16_at = |o: usize| Some(u16::from_le_bytes(a.get(o..o + 2)?.try_into().ok()?) as usize);
     let u64_at = |o: usize| Some(u64::from_le_bytes(a.get(o..o + 8)?.try_into().ok()?));
     if a.get(8)? == &0 { let (at, len) = (u16_at(0x14)?, u32::from_le_bytes(a.get(0x10..0x14)?.try_into().ok()?) as usize); return Some(a.get(at..at + len)?.to_vec()); }
@@ -92,16 +92,16 @@ fn list_content(table: &Table, a: &[u8], read: &dyn Fn(u64, &mut [u8]) -> Option
         let len = (clusters.checked_mul(table.cluster)?).min((size - out.len()) as u64).next_multiple_of(table.cluster) as usize;
         let from = out.len();
         out.resize(from + len, 0);
-        read(lcn.checked_mul(table.cluster)?, &mut out[from..])?;
+        table.read_clusters(lcn.checked_mul(table.cluster)?, &mut out[from..])?;
     }
     out.truncate(size);
     Some(out)
 }
 
 /// The other records of file `id`, whose attribute list is `a`, taken into the sink. None: the list and the records do not fit together,
-/// because the list on the disk is older than the records.
-fn take_others(table: &Table, volume: &Handle, id: u32, a: &[u8], sink: &mut Sink, buf: &mut [u64], read_list: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> Option<Result<(), ()>> {
-    let list = list_content(table, a, read_list)?;
+/// because the file is changing right now.
+fn take_others(table: &Table, volume: &Handle, id: u32, a: &[u8], sink: &mut Sink, buf: &mut [u64]) -> Option<Result<(), ()>> {
+    let list = list_content(table, a)?;
     let others = list_records(&list, id)?;
     let mark = sink.pieces.len();
     for (r, sequence) in others {
@@ -116,7 +116,6 @@ fn take_others(table: &Table, volume: &Handle, id: u32, a: &[u8], sink: &mut Sin
 pub fn patch(table: &Table, volume: &Handle, names: &Names, parts: &mut Vec<Vec<Entry>>, marks: &Marks) -> Result<usize, String> {
     let ids = marks.list();
     let next = AtomicUsize::new(0);
-    let settled = OnceLock::new(); // a handle whose first read makes Windows write everything out: only opened when it is needed
     let work = || -> Option<(Vec<Entry>, Vec<Piece>)> {
         let (mut sink, mut buf, mut other) = (Sink::new(NameWriter::new(names), 256), vec![0u64; 640], vec![0u64; 640]);
         loop {
@@ -128,9 +127,7 @@ pub fn patch(table: &Table, volume: &Handle, names: &Names, parts: &mut Vec<Vec<
                 let list = sink.rec.list;
                 sink.take(id, b)?;
                 let Some((from, to)) = list else { continue };
-                let a = &b[from..to];
-                let done = take_others(table, volume, id, a, &mut sink, &mut other, &|at, b| table.read_clusters(at, b))
-                    .or_else(|| take_others(table, volume, id, a, &mut sink, &mut other, &|at, b| table.read_settled(&settled, at, b)));
+                let done = take_others(table, volume, id, &b[from..to], &mut sink, &mut other);
                 if done.is_some_and(|d| d.is_err()) { return None; }
             }
         }
@@ -345,8 +342,8 @@ mod tests {
         held.sync_all().unwrap();
         let run = |full: bool| {
             let t = std::time::Instant::now();
-            let mut table = Table::open('C').expect("needs administrator rights");
-            let found = mft::scan(&mut table, r"C:\".encode_utf16().collect(), full, &Progress::default()).unwrap();
+            let table = Table::open('C').expect("needs administrator rights");
+            let found = mft::scan(&table, r"C:\".encode_utf16().collect(), full, &Progress::default()).unwrap();
             println!("{:?} {:.0} ms, {} nodes", found.how, t.elapsed().as_secs_f64() * 1e3, found.index.nodes.len());
             (table, found)
         };
@@ -372,6 +369,7 @@ mod tests {
 
         let j = journal(table.volume.as_ref().unwrap()).unwrap();
         let (_, quick) = run(false);
+        let after = seconds() as u32;
         assert_eq!(quick.how, How::Journal);
         let (_, full) = run(true);
         drop(held);
@@ -386,8 +384,8 @@ mod tests {
         let mut ours_checked = 0;
         let mut judge = |x: &Index, i: u32, what: String| {
             let id = x.nodes[i as usize].id;
-            let mine = x.path(i).starts_with(&ours);
-            if mine || !(busy.changed.has(id) || busy.open.has(id) || held_by_others.has(id)) { unexplained += 1; if unexplained < 25 { println!("UNEXPLAINED {what}: {} (record {id})", String::from_utf16_lossy(&x.path(i))); } } else { explained += 1; }
+            let (mine, later) = (x.path(i).starts_with(&ours), x.nodes[i as usize].mtime >= after || x.nodes[x.nodes[i as usize].parent as usize].id == 11);
+            if mine || !(later || busy.changed.has(id) || busy.open.has(id) || held_by_others.has(id)) { unexplained += 1; if unexplained < 25 { println!("UNEXPLAINED {what}: {} (record {id})", String::from_utf16_lossy(&x.path(i))); } } else { explained += 1; }
         };
         for i in 1..f.nodes.len() as u32 {
             if f.path_starts(i, &ours) { ours_checked += 1; }

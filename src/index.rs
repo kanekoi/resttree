@@ -11,6 +11,8 @@ use windows_sys::Win32::System::Memory::*;
 pub const DIR: u16 = 1;
 /// A further hard link of a file that was already counted: its allocated size is shown but not added to the folders above.
 pub const LINK: u16 = 2;
+/// NTFS: the file is in so many pieces that the list of its records does not fit into its own record.
+pub const SPREAD: u16 = 4;
 
 /// Marks "no node".
 pub const NONE: u32 = u32::MAX;

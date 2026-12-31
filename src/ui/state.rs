@@ -20,12 +20,12 @@ pub struct App {
     data: RefCell<Option<Arc<Data>>>,
     pub tree_state: RefCell<tree::Tree>, pub types_state: RefCell<types::Types>, pub map_state: RefCell<map::MapState>, pub files_state: RefCell<files::Files>,
     pub drives: RefCell<Vec<top::Drive>>,
-    /// what each line of the drop-down stands for; None: "Choose folder..."
-    pub places: RefCell<Vec<Option<String>>>,
     pub target: RefCell<String>,
+    /// the button under the mouse
+    pub hot: Cell<HWND>,
     /// the running scan and its number: answers of older ones are ignored
     pub job: RefCell<Option<Arc<Progress>>>, job_no: Cell<u32>,
-    pub tab: Cell<usize>, pub folders_too: Cell<bool>,
+    pub tab: Cell<usize>, pub folders_too: Cell<bool>, /** the File View has been open: its parts have fonts and themes */ pub files_seen: Cell<bool>,
     /// selected in the tree and the map; the block under the mouse
     pub sel: Cell<u32>, pub hover: Cell<u32>,
     /// a message for the status bar, until something else is selected
@@ -56,7 +56,7 @@ pub fn launch(main: HWND, no: u32, target: &str, full: bool) -> Arc<Progress> {
 }
 
 #[derive(Clone, Copy)]
-pub struct Rects { pub client: RECT, pub top: RECT, pub tabs: RECT, pub tree: RECT, pub types: RECT, pub map: RECT, pub include: RECT, pub exclude: RECT, pub folders: RECT, pub files: RECT, pub found: RECT, pub status: RECT }
+pub struct Rects { pub client: RECT, pub top: RECT, /** figures and bar of the drive */ pub usage: RECT, pub tabs: RECT, /** around the two tab buttons */ pub groove: RECT, pub tree: RECT, pub types: RECT, pub map: RECT, pub include: RECT, pub exclude: RECT, pub folders: RECT, pub files: RECT, pub found: RECT, pub status: RECT }
 
 impl App {
     #[allow(clippy::too_many_arguments)]
@@ -64,7 +64,7 @@ impl App {
         App {
             gfx: Cell::new(g), theme: Cell::new(Theme::current()), field_brush: Cell::new(null_mut()), main, combo, scan, tabs, tree, types, map, include, exclude, folders, files,
             data: RefCell::default(), tree_state: RefCell::default(), types_state: RefCell::default(), map_state: RefCell::default(), files_state: RefCell::default(),
-            drives: RefCell::default(), places: RefCell::default(), target: RefCell::default(), job: RefCell::default(), job_no: Cell::new(0), tab: Cell::new(0), folders_too: Cell::new(false),
+            drives: RefCell::default(), target: RefCell::default(), hot: Cell::new(null_mut()), job: RefCell::default(), job_no: Cell::new(0), tab: Cell::new(0), folders_too: Cell::new(false), files_seen: Cell::new(false),
             sel: Cell::new(NONE), hover: Cell::new(NONE), notice: RefCell::default(), quiet: Cell::new(false), ticks: Cell::new(0), widths: Cell::new([0; 12]), dragging: Cell::new(0), split_x: Cell::new(0.7), split_y: Cell::new(0.6),
         }
     }
@@ -183,33 +183,37 @@ impl App {
         let mut c = rect(0, 0, 0, 0);
         unsafe { GetClientRect(self.main, &mut c) };
         let (w, h) = (c.right, c.bottom);
-        let top = rect(0, 0, w, g.px(54));
-        let tabs = rect(0, top.bottom, w, top.bottom + g.px(32));
-        let status = rect(0, h - g.px(26), w, h);
-        let (gap, y, end) = (g.px(6), tabs.bottom, status.top);
+        let top = rect(0, 0, w, g.px(64));
+        let tabs = rect(0, top.bottom, w, top.bottom + g.px(36));
+        let usage = rect(g.px(364), g.px(8), w - g.px(16), g.px(52));
+        let groove = rect(g.px(12), tabs.top, g.px(216), tabs.top + g.px(28));
+        let status = rect(0, h - g.px(28), w, h);
+        let (gap, y, end) = (g.px(8), tabs.bottom, status.top);
         let cut_y = y + ((end - y) as f64 * self.split_y.get()) as i32;
         let cut_x = (w as f64 * self.split_x.get()) as i32;
-        let line = rect(g.px(68), y + g.px(9), 0, y + g.px(35));
-        let half = (w - g.px(68 + 68 + 24 + 110)) / 2;
+        let line = rect(g.px(12), y + g.px(8), 0, y + g.px(40));
+        let half = (w - g.px(12 + 8 + 16 + 112)) / 2;
         let include = rect(line.left, line.top, line.left + half, line.bottom);
-        let exclude = rect(include.right + g.px(68), line.top, include.right + g.px(68) + half, line.bottom);
-        let found = rect(g.px(12), end - g.px(26), w - g.px(12), end);
-        Rects { client: c, top, tabs, status, include, exclude, found,
+        let exclude = rect(include.right + g.px(8), line.top, include.right + g.px(8) + half, line.bottom);
+        let found = rect(g.px(16), end - g.px(28), w - g.px(16), end);
+        Rects { client: c, top, usage, tabs, groove, status, include, exclude, found,
             tree: rect(0, y, cut_x, cut_y), types: rect(cut_x + gap, y, w, cut_y), map: rect(0, cut_y + gap, w, end),
-            folders: rect(exclude.right + g.px(14), line.top, w - g.px(6), line.bottom), files: rect(0, line.bottom + g.px(9), w, found.top) }
+            folders: rect(exclude.right + g.px(16), line.top, w - g.px(6), line.bottom), files: rect(0, line.bottom + g.px(8), w, found.top) }
     }
 
     pub fn layout(&self) {
         let (r, g, first) = (self.rects(), self.gfx.get(), self.tab.get() == 0);
-        let (ty, by) = (r.tabs.top, r.tabs.bottom - g.px(2));
-        let inner = |e: RECT| rect(e.left + g.px(7), e.top + g.px(5), e.right - g.px(7), e.bottom - g.px(3));
+        let (tab, half) = (inset(r.groove, g.px(2)), (r.groove.left + r.groove.right) / 2);
+        let inner = |e: RECT| rect(e.left + g.px(34), e.top + g.px(8), e.right - g.px(28), e.bottom - g.px(6));
         let all = [
-            (self.combo, rect(g.px(12), g.px(14), g.px(352), g.px(414)), true), // the height includes the open list
-            (self.scan, rect(g.px(362), g.px(13), g.px(450), g.px(40)), true),
-            (self.tabs[0], rect(g.px(6), ty, g.px(102), by), true), (self.tabs[1], rect(g.px(102), ty, g.px(198), by), true),
+            (self.combo, rect(g.px(12), g.px(8), g.px(240), g.px(52)), true),
+            (self.scan, rect(g.px(248), g.px(8), g.px(340), g.px(52)), true),
+            (self.tabs[0], rect(tab.left, tab.top, half, tab.bottom), true), (self.tabs[1], rect(half, tab.top, tab.right, tab.bottom), true),
             (self.tree, r.tree, first), (self.types, r.types, first), (self.map, r.map, first),
             (self.include, inner(r.include), !first), (self.exclude, inner(r.exclude), !first), (self.folders, r.folders, !first), (self.files, r.files, !first),
         ];
+        // before the lists are shown: a visible one repaints for every column that changes
+        if first { list::fit(self, self.tree, &tree::COLUMNS, r.tree); list::fit(self, self.types, &types::COLUMNS, r.types); } else { list::fit(self, self.files, &files::COLUMNS, r.files); }
         unsafe {
             let mut p = BeginDeferWindowPos(all.len() as i32);
             for (h, r, on) in all {
@@ -218,13 +222,13 @@ impl App {
             }
             if !p.is_null() { EndDeferWindowPos(p); }
         }
-        if first { list::fit(self, self.tree, &tree::COLUMNS); list::fit(self, self.types, &types::COLUMNS); } else { list::fit(self, self.files, &files::COLUMNS); }
         self.redraw();
     }
 
     pub fn show_tab(&self, i: usize) {
         self.tab.set(i);
         self.hover.set(NONE);
+        if i == 1 && !self.files_seen.replace(true) { files_look(self); }
         self.layout();
         for h in self.tabs { unsafe { InvalidateRect(h, null(), 0) }; }
         if i == 1 && !self.data().is_some_and(|d| self.files_state.borrow().data.as_ref().is_some_and(|f| Arc::ptr_eq(f, &d))) { files::request(self); }
@@ -260,12 +264,15 @@ impl App {
 
     pub fn command(&self, id: usize, code: u32) {
         match (id, code) {
-            // handled after the drop-down has closed
-            (ID_COMBO, CBN_SELENDOK) => unsafe { PostMessageW(self.main, WM_CHOSEN, 0, 0); },
+            (ID_COMBO, BN_CLICKED) => top::pick(self),
             (ID_SCAN, BN_CLICKED) => if self.job.borrow().is_some() { self.stop(); } else { let t = self.target.borrow().clone(); self.start_scan(&t, false); },
             (ID_TAB0, BN_CLICKED) => self.show_tab(0),
             (ID_TAB1, BN_CLICKED) => self.show_tab(1),
-            (ID_INCLUDE | ID_EXCLUDE, EN_CHANGE) => files::request(self),
+            (ID_INCLUDE | ID_EXCLUDE, EN_CHANGE | EN_SETFOCUS | EN_KILLFOCUS) => {
+                let r = self.rects();
+                for e in [r.include, r.exclude] { unsafe { InvalidateRect(self.main, &e, 0) }; } // ring and "x"
+                if code == EN_CHANGE { files::request(self); }
+            }
             (ID_FOLDERS, BN_CLICKED) => { self.folders_too.set(!self.folders_too.get()); unsafe { InvalidateRect(self.folders, null(), 0) }; files::request(self); }
             _ => {}
         }
@@ -278,6 +285,7 @@ impl App {
         let typing = focus == self.include || focus == self.exclude;
         match key {
             VK_F5 => self.rescan(ctrl),
+            VK_DOWN | VK_F4 if focus == self.combo && !(alt && key == VK_F4) => top::pick(self),
             VK_F if ctrl => { self.show_tab(1); unsafe { SetFocus(self.include) }; list::send(self.include, EM_SETSEL, 0, -1); }
             VK_TAB if ctrl => { self.show_tab(1 - self.tab.get()); unsafe { SetFocus(if self.tab.get() == 0 { self.tree } else { self.files }) }; }
             VK_ESCAPE if self.job.borrow().is_some() => self.stop(),

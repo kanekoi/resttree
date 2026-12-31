@@ -2,15 +2,20 @@
 use super::theme::*;
 use super::{App, Data, WM_MAP, app, menu, post, tree, work};
 use crate::index::{Index, NONE};
-use crate::treemap::{Cell, Map, Style, render};
+use crate::treemap::{Cell, Map, Style, joins, mix, render, squarify};
+use crate::util::{commas, human};
+use std::collections::HashMap;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
+
+/// height of a folder's name strip
+const STRIP: i32 = 16;
 
 #[derive(Default)]
 pub struct MapState {
@@ -63,9 +68,9 @@ pub fn request(a: &App) {
         m.busy = true;
     }
     let (t, g, main) = (a.theme.get(), a.gfx.get(), a.main as usize);
-    let style = Style { label: g.px(16), back: t.map_back, frame: t.map_frame };
+    let style = Style { label: g.px(STRIP), back: t.map_back, frame: t.map_frame };
     let ok = work(move || {
-        let map = { let (x, e) = (&data.scan.index, &data.ext); render(x, root, r.right, r.bottom, &style, &|n| e.color(x, n)) };
+        let map = { let (x, e) = (&data.scan.index, &data.ext); render(x, root, r.right, r.bottom, &style, &|n| t.block(e.color(x, n))) };
         post(main, WM_MAP, 0, Done { data, map });
     });
     if !ok { a.map_state.borrow_mut().busy = false; }
@@ -96,18 +101,28 @@ fn picture(a: &App, d: &Done) -> Option<HBITMAPBox> {
         let old = SelectObject(dc, bmp as _);
         let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: m.w, biHeight: -m.h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..Default::default() }, ..Default::default() };
         SetDIBitsToDevice(dc, 0, 0, m.w as u32, m.h as u32, 0, 0, 0, m.h as u32, m.px.as_ptr() as _, &bi, DIB_RGB_COLORS);
-        SelectObject(dc, g.font as _);
-        let high = g.px(16);
+        SelectObject(dc, g.small as _);
+        // a strip names its folder and those inside that fill nearly all of it: "Users › me › AppData"
+        let (mut strips, mut owner): (Vec<(&Cell, Vec<u16>)>, HashMap<u32, usize>) = (vec![], HashMap::new());
+        let line = g.px(15);
         for c in &m.cells {
             let (w, h) = (c.x1 - c.x0, c.y1 - c.y0);
             let n = &x.nodes[c.node as usize];
             if n.is_dir() {
-                if c.label && w > g.px(24) { text(dc, rect(c.x0 + g.px(4), c.y0, c.x1 - g.px(2), c.y0 + high), &tree::cell(x, c.node, 0), t.text, DT_LEFT); }
-            } else if w > g.px(56) && h > high {
+                if c.label { owner.insert(c.node, strips.len()); strips.push((c, if c.depth == 0 { x.path(c.node) } else { x.name(c.node).to_vec() })); }
+                else if c.depth > 0 && joins(x, c.node) && let Some(&i) = owner.get(&n.parent) {
+                    owner.insert(c.node, i);
+                    strips[i].1.extend(units("  ›  "));
+                    strips[i].1.extend(x.name(c.node));
+                }
+            } else if w > g.px(52) && h > g.px(20) {
                 let block = m.px[(c.y0 + h / 2) as usize * m.w as usize + (c.x0 + w / 2) as usize];
-                text(dc, rect(c.x0 + g.px(4), c.y0 + g.px(1), c.x1 - g.px(3), c.y0 + high + g.px(1)), x.name(c.node), if luma(block) > 140 { 0x101214 } else { 0xf5f6f8 }, DT_LEFT);
+                let (ink, r) = (if luma(block) > 112 { 0x0c1018 } else { 0xf5f6f8 }, rect(c.x0 + g.px(6), c.y0 + g.px(3), c.x1 - g.px(5), c.y0 + g.px(3) + line));
+                text(dc, r, x.name(c.node), ink, DT_LEFT);
+                if h > g.px(40) { str(dc, rect(r.left, r.bottom, r.right, r.bottom + line), &human(n.alloc), mix(ink, block, 80), DT_LEFT); }
             }
         }
+        for (c, name) in &strips { text(dc, rect(c.x0 + g.px(6), c.y0, c.x1 - g.px(3), c.y0 + g.px(STRIP) + 1), name, if c.depth < 3 { t.text } else { t.dim }, DT_LEFT); }
         SelectObject(dc, old);
         DeleteDC(dc);
         Some(HBITMAPBox(bmp))
@@ -130,10 +145,7 @@ fn paint(a: &App, h: HWND, dc: HDC) {
     let mut r = rect(0, 0, 0, 0);
     unsafe { GetClientRect(h, &mut r) };
     let (m, t, g) = (a.map_state.borrow(), a.theme.get(), a.gfx.get());
-    if m.picture.0.is_null() {
-        fill(dc, r, t.map_back);
-        return str_in(dc, g.font, r, if a.job.borrow().is_some() { "The treemap appears here when the scan is done" } else { "" }, t.dim, DT_CENTER);
-    }
+    if m.picture.0.is_null() { return waiting(a, dc, r); }
     unsafe {
         let mem = CreateCompatibleDC(dc);
         let old = SelectObject(mem, m.picture.0 as _);
@@ -144,12 +156,66 @@ fn paint(a: &App, h: HWND, dc: HDC) {
         SelectObject(mem, old);
         DeleteDC(mem);
     }
-    if a.sel.get() != NONE && let Some(d) = &m.data && let Some(c) = cell_of(&d.scan.index, &m.cells, a.sel.get()) {
-        let at = |v: i32, new: i32, old: i32| if new == old { v } else { (v as i64 * new as i64 / old.max(1) as i64) as i32 };
-        let o = rect(at(c.x0, r.right, m.w), at(c.y0, r.bottom, m.h), at(c.x1, r.right, m.w), at(c.y1, r.bottom, m.h));
-        frame(dc, o, g.px(2), if unsafe { GetFocus() } == h { t.accent } else { t.text });
-        frame(dc, rect(o.left + g.px(2), o.top + g.px(2), o.right - g.px(2), o.bottom - g.px(2)), 1, t.map_back);
+    let Some(d) = &m.data else { return };
+    let at = |v: i32, new: i32, old: i32| if new == old { v } else { (v as i64 * new as i64 / old.max(1) as i64) as i32 };
+    let place = |c: &Cell| rect(at(c.x0, r.right, m.w), at(c.y0, r.bottom, m.h), at(c.x1, r.right, m.w), at(c.y1, r.bottom, m.h));
+    let focus = unsafe { GetFocus() } == h;
+    if a.sel.get() != NONE && let Some(c) = cell_of(&d.scan.index, &m.cells, a.sel.get()) {
+        let o = place(c);
+        // an outline around everything says nothing, unless it shows that the keys go here
+        if c.depth > 0 {
+            for (k, alpha) in [(1, 110), (2, 60), (3, 28)] { glow(dc, inset(o, -g.px(k)), g.px(1), t.accent, alpha); }
+            frame(dc, o, g.px(2), if focus { t.accent } else { mix(t.accent, t.text, 128) });
+            frame(dc, inset(o, g.px(2)), 1, t.map_back);
+        } else if focus { frame(dc, o, g.px(2), t.accent); }
     }
+    if a.hover.get() != NONE && let Some(c) = m.cells.iter().find(|c| c.node == a.hover.get() && c.depth > 0) {
+        let o = place(c);
+        let light = if t.dark { 0xffffff } else { 0x000000 };
+        // a folder: only its strip lights up, the blocks in it keep their colours
+        let body = if !d.scan.index.nodes[c.node as usize].is_dir() { o } else if c.label { rect(o.left, o.top, o.right, o.top + g.px(STRIP) + 1) } else { rect(0, 0, 0, 0) };
+        tint(dc, body, light, 44);
+        glow(dc, o, 1, light, 190);
+    }
+}
+
+/// A frame that lets through what is under it.
+fn glow(dc: HDC, r: RECT, thick: i32, c: u32, alpha: u8) {
+    for e in [rect(r.left, r.top, r.right, r.top + thick), rect(r.left, r.bottom - thick, r.right, r.bottom), rect(r.left, r.top + thick, r.left + thick, r.bottom - thick), rect(r.right - thick, r.top + thick, r.right, r.bottom - thick)] { tint(dc, e, c, alpha); }
+}
+
+/// Before the first picture: calm blocks where the map will be and how far the scan is.
+fn waiting(a: &App, dc: HDC, r: RECT) {
+    let (t, g) = (a.theme.get(), a.gfx.get());
+    fill(dc, r, t.map_back);
+    let job = a.job.borrow();
+    let Some(p) = job.as_ref() else { return };
+    let areas = [22.0, 15.0, 12.0, 10.0, 9.0, 7.0, 6.0, 5.0, 4.0, 3.5, 2.5, 2.0, 1.2, 0.8].map(|v: f64| v / 100.0 * r.right as f64 * r.bottom as f64);
+    let mut rects = vec![];
+    squarify(&areas, [0.0, 0.0, r.right as f64, r.bottom as f64], &mut rects);
+    for (i, b) in rects.iter().enumerate() { round(dc, rect(b[0] as i32 + 1, b[1] as i32 + 1, b[2] as i32 - 1, b[3] as i32 - 1), g.px(4), t.map_back, (0, 0), mix(t.map_back, t.track, 90 + (i as u32 * 53) % 90)); }
+    let mid = r.bottom / 2;
+    let b = rect(r.right / 2 - g.px(130), mid - g.px(34), r.right / 2 + g.px(130), mid + g.px(34));
+    round(dc, b, g.px(10), mix(t.map_back, t.track, 130), (1, t.line), t.bg);
+    str_in(dc, g.large, rect(b.left, mid - g.px(25), b.right, mid + g.px(1)), &commas(p.done.load(Relaxed)), t.text, DT_CENTER);
+    str_in(dc, g.small, rect(b.left, mid + g.px(3), b.right, mid + g.px(22)), "files and folders read so far", t.dim, DT_CENTER);
+}
+
+/// Repaints the block of `node` and a little around it.
+fn touch(a: &App, node: u32) {
+    let m = a.map_state.borrow();
+    let mut r = rect(0, 0, 0, 0);
+    unsafe { GetClientRect(a.map, &mut r) };
+    if (m.w, m.h) != (r.right, r.bottom) { unsafe { InvalidateRect(a.map, null(), 0) }; return; }
+    if let Some(c) = m.cells.iter().find(|c| c.node == node) { unsafe { InvalidateRect(a.map, &rect(c.x0, c.y0, c.x1, c.y1), 0) }; }
+}
+
+/// The mouse went to another block, or away (NONE).
+fn hover(a: &App, n: u32) {
+    let old = a.hover.replace(n);
+    if old == n { return; }
+    for i in [old, n] { if i != NONE { touch(a, i); } }
+    a.status_changed();
 }
 
 fn hit(a: &App, lp: LPARAM) -> Option<u32> {
@@ -191,11 +257,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => { SetFocus(h); if let Some(n) = hit(a, lp) { tree::reveal(a, n); } }
             WM_LBUTTONDBLCLK => if let Some(n) = hit(a, lp) { zoom_in(a, n); },
             WM_MOUSEMOVE => {
-                let n = hit(a, lp).unwrap_or(NONE);
-                if a.hover.replace(n) != n { a.status_changed(); }
+                hover(a, hit(a, lp).unwrap_or(NONE));
                 TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 });
             }
-            WM_MOUSELEAVE => if a.hover.replace(NONE) != NONE { a.status_changed(); },
+            WM_MOUSELEAVE => hover(a, NONE),
             WM_CONTEXTMENU => menu::show(a, h, lp),
             _ => return DefWindowProcW(h, msg, wp, lp),
         }

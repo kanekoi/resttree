@@ -1,5 +1,5 @@
 //! One NTFS file record: what it says about its file. Pure code over raw disk bytes, so every offset read from them is checked.
-use crate::index::{DIR, Entry, LINK, NameWriter};
+use crate::index::{DIR, Entry, LINK, NameWriter, SPREAD};
 
 pub const RECORD_MASK: u64 = 0xFFFF_FFFF_FFFF; // a file reference: 48 bits record number, 16 bits sequence number
 pub const ROOT: u32 = 5;
@@ -83,7 +83,7 @@ fn read_checked(b: &[u8], r: &mut Record) -> Option<()> {
 }
 
 /// A record of a file that is spread over several records (an attribute list, or an extension record): joined by `join`.
-pub struct Piece { pub base: u32, pub id: u32, pub is_base: bool, pub dir: bool, pub mtime: u32, pub attrs: u32, pub size: u64, pub alloc: u64, pub names: Vec<PieceName> }
+pub struct Piece { pub base: u32, pub id: u32, pub is_base: bool, pub spread: bool, pub dir: bool, pub mtime: u32, pub attrs: u32, pub size: u64, pub alloc: u64, pub names: Vec<PieceName> }
 
 #[derive(Clone, Copy)]
 pub struct PieceName { parent: u32, name: u32, len: u16, space: u8 }
@@ -103,7 +103,7 @@ impl<'a> Sink<'a> {
         if r.base != 0 || r.list.is_some() {
             let mut names = Vec::with_capacity(r.count);
             for n in &r.names[..r.count] { let (name, len) = self.names.push(text(n))?; names.push(PieceName { parent: n.parent, name, len, space: n.space }); }
-            self.pieces.push(Piece { base: if r.base == 0 { id } else { r.base }, id, is_base: r.base == 0, dir: r.dir, mtime: r.mtime, attrs: r.attrs, size: r.size, alloc: r.alloc, names });
+            self.pieces.push(Piece { base: if r.base == 0 { id } else { r.base }, id, is_base: r.base == 0, spread: r.list.is_some_and(|(o, _)| b[o + 8] != 0), dir: r.dir, mtime: r.mtime, attrs: r.attrs, size: r.size, alloc: r.alloc, names });
             return Some(());
         }
         let mut flags = r.dir as u16 * DIR;
@@ -123,7 +123,7 @@ pub fn join(mut pieces: Vec<Piece>, out: &mut Vec<Entry>) {
         let base = &file[0];
         if !base.is_base { continue; } // left over from a deleted file
         let (size, alloc) = file.iter().fold((0u64, 0u64), |(s, a), p| (s.saturating_add(p.size), a.saturating_add(p.alloc)));
-        let mut flags = base.dir as u16 * DIR;
+        let mut flags = base.dir as u16 * DIR | base.spread as u16 * SPREAD;
         for n in file.iter().flat_map(|p| &p.names).filter(|n| n.space != DOS) {
             out.push(Entry { size, alloc, id: base.base, parent: n.parent, name: n.name, name_len: n.len, flags, mtime: base.mtime, attrs: base.attrs });
             flags |= LINK;

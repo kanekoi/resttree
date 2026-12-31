@@ -35,8 +35,6 @@ const WM_MAP: u32 = WM_APP + 2;
 const WM_FOUND: u32 = WM_APP + 3;
 const WM_DRIVES: u32 = WM_APP + 4;
 const WM_NOTICE: u32 = WM_APP + 5;
-/// a line of the drop-down was picked
-const WM_CHOSEN: u32 = WM_APP + 6;
 
 const ID_COMBO: usize = 10; const ID_SCAN: usize = 11; const ID_TAB0: usize = 12; const ID_TAB1: usize = 13; const ID_TREE: usize = 14; const ID_TYPES: usize = 15; const ID_INCLUDE: usize = 16; const ID_EXCLUDE: usize = 17; const ID_FOLDERS: usize = 18; const ID_FILES: usize = 19;
 
@@ -91,6 +89,7 @@ pub fn run(target: Option<String>) {
         // the frame is shown and the scan runs before the controls exist: they take longer than both
         let test = std::env::var_os("RESTTREE_TEST").is_some();
         let main = frame_window(test);
+        if !test { SetForegroundWindow(main); } // started by the task of /install it would open behind the others
         trace("window on screen", started);
         let target = clean(target.as_deref().unwrap_or("C:"));
         let job = if main.is_null() { None } else { Some(state::launch(main, 1, &target, false)) };
@@ -127,7 +126,7 @@ unsafe fn frame_window(test: bool) -> HWND {
         RegisterClassW(&class);
         let main = CreateWindowExW(0, w!("RestTree"), w!("RestTree"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, null_mut(), null_mut(), instance, null());
         if main.is_null() { return main; }
-        dark_title(main, t.dark);
+        title_bar(main, &t);
         let mut area = rect(0, 0, 0, 0);
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area as *mut _ as _, 0);
         let dpi = GetDpiForWindow(main).max(96) as i32;
@@ -140,7 +139,8 @@ unsafe fn frame_window(test: bool) -> HWND {
     }
 }
 
-unsafe fn dark_title(main: HWND, dark: bool) { unsafe { DwmSetWindowAttribute(main, 20, &(dark as i32) as *const _ as _, 4) }; }
+/// Dark or light buttons, and the header's colour, so that both are one surface (Windows 10 ignores the colours).
+unsafe fn title_bar(main: HWND, t: &Theme) { for (what, v) in [(20, t.dark as u32), (35, rgb(t.bg)), (36, rgb(t.dim))] { unsafe { DwmSetWindowAttribute(main, what, &v as *const _ as _, 4) }; } }
 
 /// Everything inside the main window.
 unsafe fn controls(main: HWND) -> Option<&'static App> {
@@ -148,12 +148,14 @@ unsafe fn controls(main: HWND) -> Option<&'static App> {
     unsafe {
         let instance = GetModuleHandleW(null());
         InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES });
+        let from = Instant::now();
         let g = Gfx::new(GetDpiForWindow(main).max(96) as i32);
+        trace("  fonts", from);
         // hidden until the layout has placed them
         let child = |class, text, style: u32, id: usize| CreateWindowExW(0, class, text, WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP | style, 0, 0, 0, 0, main, id as _, instance, null());
         let button = |text, id| child(w!("BUTTON"), text, BS_OWNERDRAW as u32, id);
         let edit = |text, id| child(w!("EDIT"), text, ES_AUTOHSCROLL as u32, id);
-        let combo = child(w!("COMBOBOX"), w!("Drive or folder"), WS_VSCROLL | CBS_DROPDOWNLIST as u32 | CBS_HASSTRINGS as u32, ID_COMBO);
+        let combo = button(w!("Drive or folder"), ID_COMBO);
         let scan = button(w!("Scan"), ID_SCAN);
         let tabs = [button(w!("Tree View"), ID_TAB0), button(w!("File View"), ID_TAB1)];
         let tree = list::create(main, ID_TREE, w!("Folders"), &tree::COLUMNS);
@@ -163,28 +165,38 @@ unsafe fn controls(main: HWND) -> Option<&'static App> {
         let folders = button(w!("Folders too"), ID_FOLDERS);
         let files = list::create(main, ID_FILES, w!("Files"), &files::COLUMNS);
         if [combo, scan, tabs[0], tabs[1], tree, types, map, include, exclude, folders, files].iter().any(|h| h.is_null()) { return None; }
-        list::send(include, EM_SETCUEBANNER, 1, w!("*.mp4 or part of a name") as isize);
-        list::send(exclude, EM_SETCUEBANNER, 1, w!("what to leave out") as isize);
+        list::send(include, EM_SETCUEBANNER, 1, w!("Include: *.mp4 or part of a name") as isize);
+        list::send(exclude, EM_SETCUEBANNER, 1, w!("Exclude: what to leave out") as isize);
         let a: &'static App = Box::leak(Box::new(App::new(g, main, combo, scan, tabs, tree, types, map, include, exclude, folders, files)));
         APP.with(|c| c.set(Some(a)));
+        trace("  child windows", from);
         apply_look(a);
+        trace("  look", from);
         a.show_tab(0);
+        trace("  layout", from);
         Some(a)
     }
 }
 
+/// The same for the File View, which waits until it is first opened: the start is faster without it.
+fn files_look(a: &App) {
+    let (t, g) = (a.theme.get(), a.gfx.get());
+    for e in [a.include, a.exclude] {
+        list::send(e, WM_SETFONT, g.font as usize, 1);
+        unsafe { SetWindowTheme(e, if t.dark { w!("DarkMode_CFD") } else { w!("CFD") }, null()) };
+    }
+    list::style(a, a.files, &files::COLUMNS);
+}
+
 /// Fonts, colours and themes of all parts, at the start and after a theme or DPI change.
 fn apply_look(a: &App) {
-    let (t, g) = (a.theme.get(), a.gfx.get());
+    let t = a.theme.get();
     unsafe {
-        dark_title(a.main, t.dark);
+        title_bar(a.main, &t);
         sys::menus_dark(t.dark);
-        for h in [a.combo, a.scan, a.tabs[0], a.tabs[1], a.include, a.exclude, a.folders] { list::send(h, WM_SETFONT, g.font as usize, 1); }
-        SetWindowTheme(a.combo, if t.dark { w!("DarkMode_CFD") } else { w!("CFD") }, null());
-        for e in [a.include, a.exclude] { SetWindowTheme(e, if t.dark { w!("DarkMode_CFD") } else { w!("CFD") }, null()); }
         list::style(a, a.tree, &tree::COLUMNS);
         list::style(a, a.types, &types::COLUMNS);
-        list::style(a, a.files, &files::COLUMNS);
+        if a.files_seen.get() { files_look(a); }
         DeleteObject(a.field_brush.replace(CreateSolidBrush(rgb(t.field))) as _);
         RedrawWindow(a.main, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
@@ -223,6 +235,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 return a.field_brush.get() as LRESULT;
             }
             WM_SETCURSOR => {
+                // every child asks us first, which tells what is under the mouse
+                let old = a.hot.replace(wp as HWND);
+                if old != wp as HWND { for b in [a.combo, a.scan, a.tabs[0], a.tabs[1], a.folders] { if b == old || b == wp as HWND { InvalidateRect(b, null(), 0); } } }
                 if wp as HWND == h && (lp & 0xffff) as u32 == HTCLIENT {
                     let mut p = POINT::default();
                     GetCursorPos(&mut p);
@@ -231,11 +246,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 return DefWindowProcW(h, msg, wp, lp);
             }
-            WM_LBUTTONDOWN => if let Some(s) = a.splitter_at(lp as i16 as i32, (lp >> 16) as i16 as i32) { a.dragging.set(s); SetCapture(h); },
+            WM_LBUTTONDOWN => if let Some(s) = a.splitter_at(lp as i16 as i32, (lp >> 16) as i16 as i32) { a.dragging.set(s); SetCapture(h); } else if let Some(e) = top::clear_at(a, lp as i16 as i32, (lp >> 16) as i16 as i32) { SetWindowTextW(e, w!("")); SetFocus(e); },
             WM_MOUSEMOVE => a.drag(lp as i16 as i32, (lp >> 16) as i16 as i32),
             WM_LBUTTONUP => if a.dragging.replace(0) != 0 { ReleaseCapture(); },
             WM_CAPTURECHANGED => a.dragging.set(0),
-            WM_TIMER => { a.ticks.set(a.ticks.get() + 1); a.redraw_top(); }
+            WM_TIMER => { a.ticks.set(a.ticks.get() + 1); a.redraw_top(); if a.data().is_none() { InvalidateRect(a.map, null(), 0); } }
             WM_SETFOCUS => { SetFocus(if a.tab.get() == 0 { a.tree } else { a.files }); }
             WM_DPICHANGED => {
                 a.gfx.replace(Gfx::new((wp & 0xffff) as i32)).free();
@@ -252,7 +267,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_FOUND => files::done(a, boxed!(files::Done)),
             WM_DRIVES => top::fill_drives(a, Some(boxed!(Vec<top::Drive>))),
             WM_NOTICE => a.say(boxed!(String)),
-            WM_CHOSEN => top::chosen(a),
             WM_CLOSE => { a.stop(); DestroyWindow(h); }
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(h, msg, wp, lp),
