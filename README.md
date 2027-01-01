@@ -74,6 +74,7 @@ every file name.
 - The first scan is bound by the drive. When the change journal has overflowed since the last scan, the next one is a first scan again (see Speed).
 - Scans of a single folder, and of a drive without administrator rights, show too little allocated space for files that Windows itself keeps compressed
   (`C:\Windows` here: 7.4 instead of 14.1 GB). Scan the whole drive for the right numbers.
+- A file that a program is writing at this moment can be slightly behind in a fast scan (seen: a 391 MB database that was 0.4 MB larger). `Ctrl+F5` reads everything.
 - When a file has several hard links, its space counts once; which of the links gets it can differ from WizTree's choice.
 - Not there: duplicate search, live updates while the window is open, printing.
 
