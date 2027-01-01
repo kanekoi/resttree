@@ -14,13 +14,21 @@ switches, taking turns, timed from process start to exit while other programs us
 
 | | WizTree 4.34 | resttree |
 |---|---|---|
-| Scan of a drive that was scanned before | 9.3 s, 8.9 s | **0.52 s, 0.57 s** |
+| Scan of a drive that was scanned a short while ago (see below) | 9.3 s, 8.9 s | **0.52 s, 0.57 s** |
 | First scan of the drive | 9.3 s, 8.9 s | **4.2 s, 3.9 s** |
 | Scan and a CSV file with all 1.7 million rows | 15.0 s | **1.1 s** |
-| Window on the screen (median of 5) | 1731 ms | **48 ms** |
+| Window frame on the screen (median of 5) | 1731 ms | **48 ms** |
 | Most memory used | 800 MB | **273 MB** |
 
 The first scan has to read the whole file table, and on that drive the table alone takes about 3 seconds to read, whatever program does it.
+
+**How long a scan stays "a short while ago"** depends on Windows: its change journal keeps only the latest 32 MB of changes. On a quiet PC that should be much
+longer, but on the laptop above, while several programs were being compiled, it was only 25 minutes. After that the next scan is a first scan again. A larger journal (here 1 GB at
+most) makes the fast scans last about 30 times longer. It is a setting of Windows, so resttree does not touch it; as administrator:
+
+```
+fsutil usn createjournal m=1073741824 a=134217728 C:
+```
 
 **Checked against WizTree:** of 1,771,604 entries, 1,766,662 agreed in size, allocated size, attributes and folder totals. Most of the rest are hard links whose
 space WizTree books under another of their names, folders that contain such links, and files that changed between the two scans.
@@ -63,8 +71,9 @@ every file name.
 ## Limits
 
 - NTFS drives with administrator rights get the fast path. Other file systems, network paths and runs without the rights use the folder walk.
-- The first scan is bound by the drive. When the change journal has overflowed since the last scan, the next one is a first scan again.
-- Without administrator rights, files that Windows itself keeps compressed show too little allocated space (`C:\Windows` here: 7.4 instead of 14.1 GB).
+- The first scan is bound by the drive. When the change journal has overflowed since the last scan, the next one is a first scan again (see Speed).
+- Scans of a single folder, and of a drive without administrator rights, show too little allocated space for files that Windows itself keeps compressed
+  (`C:\Windows` here: 7.4 instead of 14.1 GB). Scan the whole drive for the right numbers.
 - When a file has several hard links, its space counts once; which of the links gets it can differ from WizTree's choice.
 - Not there: duplicate search, live updates while the window is open, printing.
 

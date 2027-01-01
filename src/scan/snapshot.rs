@@ -154,17 +154,17 @@ pub fn patch(table: &Table, volume: &Handle, names: &Names, parts: &mut Vec<Vec<
 /// Marks from the journal for a scan that starts now: what changed too recently to be on the disk for sure, and what is open.
 pub fn recent(volume: &Handle, j: &Journal, records: usize) -> Result<Changes, u32> {
     let now = (seconds() as i64 + 11_644_473_600) * 10_000_000;
-    insist(j.first, j.next, |from| follow(volume, j, from, now - SETTLE, Marks::new(records), records))
+    // 0 means the oldest record there is, wherever that is by now. Any other start must be a record or a multiple of 4096 (else error 87)
+    insist(|| follow(volume, j, 0, now - SETTLE, Marks::new(records), records))
 }
 
-/// A busy journal drops its oldest records at any moment, also between asking where it begins and reading there. Up to four tries; each begins
-/// a quarter further on (or at the same place when `next` is `first`), so the newest records, which matter most, are reached in any case.
-pub fn insist<T>(first: i64, next: i64, mut read: impl FnMut(i64) -> Result<T, u32>) -> Result<T, u32> {
-    let mut last = read(first);
-    for quarter in 1..4 {
+/// A busy journal drops its oldest records at any moment, also under somebody who is reading them (error 1181). Up to four tries.
+pub fn insist<T>(mut read: impl FnMut() -> Result<T, u32>) -> Result<T, u32> {
+    let mut last = read();
+    for _ in 1..4 {
         if last.is_ok() { break; }
         std::thread::sleep(std::time::Duration::from_millis(15));
-        last = read(first + (next - first) / 4 * quarter);
+        last = read();
     }
     last
 }
@@ -326,11 +326,12 @@ mod tests {
     }
 
     #[test]
-    fn a_journal_that_lost_its_beginning_is_read_from_further_on() {
-        assert_eq!(insist(1000, 5000, |from| if from < 2500 { Err(1181) } else { Ok(from) }), Ok(3000));
+    fn a_busy_journal_is_read_again_but_not_forever() {
         let mut tries = 0;
-        assert_eq!(insist(7, 7, |from| { tries += 1; if tries < 3 { Err(5) } else { Ok(from) } }), Ok(7));
-        assert_eq!(insist(0, 8, |_| Err::<(), _>(1181)), Err(1181));
+        assert_eq!(insist(|| { tries += 1; if tries < 3 { Err(1181) } else { Ok(tries) } }), Ok(3));
+        tries = 0;
+        assert_eq!(insist(|| { tries += 1; Err::<(), _>(1181) }), Err(1181));
+        assert_eq!(tries, 4);
     }
 
     #[test]
